@@ -8,5 +8,6 @@ __pycache__/
 .DS_Store
 research/.venv/
 research/ci_smoke_log.jsonl
+research/test_hitl_log.jsonl
 python/build/
 python/*.so

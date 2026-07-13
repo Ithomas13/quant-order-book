@@ -25,20 +25,36 @@ value. Every number below can be regenerated with one command; see
 - Agentic research loop (LangGraph) that proposes/backtests/judges book-imbalance signal variants
   **against the real engine** (not a standalone computation), gated by a three-part guardrail:
   Bonferroni-corrected statistical significance, a transaction-cost floor, and a required rationale.
+- **Schema-validated structured outputs** (pydantic) for both the propose and judge LLM steps —
+  malformed or off-schema LLM responses are rejected and fall back to a deterministic default, never
+  silently coerced.
+- **Real human-in-the-loop approval gate** (LangGraph `interrupt`/`Command(resume=...)`, not a CLI
+  hack) — any candidate that clears every automated guardrail still pauses for human sign-off before
+  final promotion. Verified with a dedicated test (`research/test_hitl.py`) using a forced passing
+  scenario, since the real 15-window run never naturally clears the economic gate (see below).
+- **MCP server** (`research/mcp_server.py`) exposing the engine + backtester as tools over the real
+  Model Context Protocol, for any MCP-compatible agent host — verified with a real stdio
+  client/server round trip (`research/test_mcp_server.py`), not just decorated functions.
 
-**Not yet implemented (see [Roadmap](#roadmap)):** MCP tool exposure; human-in-the-loop promotion
-UI; schema-validated structured outputs; eval harness; observability/tracing; deflated-Sharpe /
-autocorrelation-robust significance testing beyond the current Bonferroni z-test; live market-data
-feed handling.
+**Not yet implemented (see [Roadmap](#roadmap)):** LLM eval harness; observability/tracing;
+deflated-Sharpe / autocorrelation-robust significance testing beyond the current Bonferroni z-test;
+live market-data feed handling.
 
 ## Architecture
 
 ```
         LAYER 3 — Agentic research loop (LangGraph)                [implemented]
-          propose window -> backtest -> LLM interprets -> log
+          propose (schema-validated) -> backtest -> judge
+          (schema-validated) -> guardrail -> HUMAN APPROVAL
+          (real interrupt/resume, only if guardrail passed) -> log
                     |
-          STATISTICAL GUARDRAIL (code, not the LLM):
-          Bonferroni-corrected out-of-sample significance test      [implemented]
+          GUARDRAIL (code, not the LLM):
+          statistical significance (Bonferroni) + economic            [implemented]
+          significance (cost floor) + required rationale
+                    |
+        Also exposed over MCP (research/mcp_server.py) for            [implemented]
+        external agent hosts — see Honesty Notes for why the
+        internal loop calls the engine directly instead of via MCP
                     |
         LAYER 2 — Python research layer (pandas + pybind11)         [implemented]
           Replays real trades through the REAL C++ engine once,
@@ -149,11 +165,21 @@ project's current scope and its limits.
   A more rigorous version (block-bootstrap or Newey-West-adjusted significance, deflated Sharpe)
   is planned, not yet implemented — treat the current hit-rate numbers as directionally real but
   not final research-grade results.
-- **The LLM never decides promotion.** It proposes which window to try and writes an
-  interpretation. Promotion is decided entirely by the code guardrail in `guardrail_node`. This is
-  deliberate: "trust the guardrails, not the agent."
-- **This is not a trading strategy result.** No PnL, transaction-cost modeling, or execution
-  simulation exists yet — this is signal-research tooling, not a backtested strategy.
+- **The LLM never decides promotion, and now neither does the code alone.** The LLM proposes/
+  interprets; `guardrail_node` decides eligibility (statistics + economics + rationale-exists); a
+  human still has to approve via the real `interrupt()` gate before anything is marked promoted.
+  Verified with `research/test_hitl.py`, since the real 15-window run never naturally reaches this
+  gate (nothing clears the economic guardrail) — the test forces a passing scenario and confirms a
+  human REJECTING an eligible candidate still blocks promotion, proving the gate isn't cosmetic.
+- **The MCP server is a genuine external interface, not internal plumbing the agent calls itself
+  through.** `research/signal_agent.py`'s LangGraph loop calls `engine_backtest.py` directly,
+  in-process — the right choice for a loop that runs dozens of times per session, where MCP's
+  process/IPC overhead would be pure cost. `research/mcp_server.py` exposes the same engine/
+  backtester capabilities over the real protocol for OTHER agent hosts to use. Both are real; they
+  serve different purposes. Don't describe the LangGraph loop itself as "running over MCP" — it isn't.
+- **This is not a trading strategy result.** No PnL, transaction-cost modeling beyond the simple
+  cost-floor check, or execution simulation exists yet — this is signal-research tooling, not a
+  backtested strategy.
 
 ## Reproducing These Numbers
 
@@ -176,7 +202,13 @@ research/.venv/bin/python python/test_bindings.py   # verifies the binding itsel
 research/.venv/bin/python research/signal_agent.py \
     --csv data/BTCUSDT-aggTrades-2026-07-10.csv --iterations 15
 
-# 4. Fast end-to-end check (build + tests + smoke-scale bench + bindings + agent run)
+# 4. Real MCP client/server round trip (engine + backtester over the protocol)
+research/.venv/bin/python research/test_mcp_server.py data/BTCUSDT-aggTrades-2026-07-10.csv
+
+# 5. Human-in-the-loop interrupt/resume mechanics (forced scenario)
+research/.venv/bin/python research/test_hitl.py
+
+# 6. Fast end-to-end check (everything above, at smoke scale, in one script)
 ./scripts/ci.sh
 ```
 
@@ -187,8 +219,6 @@ Not yet built. Listed here for scope/transparency, not implied as done.
 - **Phase 5 remainder — more rigorous statistics.** Deflated Sharpe / proper multiple-testing
   correction beyond Bonferroni, autocorrelation-robust significance testing (block bootstrap or
   Newey-West) beyond the same-timestamp deduplication already applied.
-- **Phase 6 — Full agentic loop.** MCP tool exposure (engine + backtester as agent tools),
-  human-in-the-loop promotion approval, schema-validated structured signal outputs.
 - **Phase 7 — Production-readiness layer.** LLM eval harness (golden dataset, regression evals,
   judge calibration against the guardrails) and observability/tracing (Langfuse/LangSmith) with
   cost/latency optimization.
@@ -201,6 +231,10 @@ Not yet built. Listed here for scope/transparency, not implied as done.
   `research/signal_agent.py`) — every candidate must clear statistical significance, a modeled
   round-trip cost, AND have a logged, non-trivial rationale before promotion. In the full 15-window
   real-data run, this correctly rejected all 15 (statistically real, economically not viable).
+- ~~Phase 6 — Full agentic loop~~ — MCP tool exposure (`research/mcp_server.py`, real stdio-tested),
+  human-in-the-loop promotion approval (`approval_node`, real LangGraph `interrupt`, tested with a
+  forced scenario in `research/test_hitl.py`), schema-validated structured outputs
+  (`research/schemas.py`, pydantic, for both propose and judge steps).
 
 ## Repo Layout
 
@@ -209,7 +243,8 @@ include/lob/        C++ order book / matching engine (header-only)
 tests/               Correctness test suite
 bench/               Benchmark harness (synthetic A/B + real-data replay) and committed results
 python/              pybind11 bindings exposing the engine to Python, + binding correctness tests
-research/            Agentic signal-research loop (LangGraph), engine-backed backtester, LLM backend
+research/            Agentic loop (LangGraph), engine-backed backtester, LLM backend, schemas,
+                     MCP server + client test, HITL interrupt/resume test
 data/                Downloaded market data (gitignored — see scripts/fetch_data.sh)
-scripts/             Data fetch + full reproduce script
+scripts/             Data fetch + CI + full reproduce script
 ```

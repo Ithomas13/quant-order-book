@@ -1,3 +1,5 @@
 pandas==3.0.3
 langgraph==1.2.9
 anthropic==0.116.0
+pydantic==2.13.4
+mcp==1.28.1

@@ -49,9 +49,12 @@ from typing import TypedDict
 import pandas as pd
 
 from langgraph.graph import StateGraph, END
+from langgraph.types import interrupt, Command
+from langgraph.checkpoint.memory import MemorySaver
 
 from llm_backend import LLMBackend
 from engine_backtest import run_engine_replay, backtest_engine_signal
+from schemas import parse_signal_proposal, parse_judge_verdict
 
 MIN_TEST_SAMPLES = 200
 HORIZON = 50  # trades ahead used to define the forward-looking label
@@ -97,114 +100,153 @@ def load_trades(csv_path: str) -> pd.DataFrame:
 
 
 class ResearchState(TypedDict):
+    """Checkpointed by MemorySaver on every node transition (required for
+    interrupt()/Command(resume=...) to work) — every field here MUST be
+    msgpack-serializable. Large arrays and live objects (the LLM backend, the
+    engine-computed feature series) deliberately do NOT live here; they're
+    captured by closure in a RuntimeContext instead (see build_graph)."""
     iteration: int
     max_iterations: int
     tried: list
     history: list
     candidate_window: int
+    proposal_reasoning: str
     backtest_result: dict
+    gate_result: dict
     judge_rationale: str
     llm_judge_mode: str
-    imbalance: object   # np.ndarray, engine-computed once in main(), reused every iteration
-    price: object        # np.ndarray, same length/index as imbalance
     log_path: str
-    backend: object
     llm_calls: list
 
 
-def propose_node(state: ResearchState) -> dict:
-    state["iteration"] += 1
-    remaining = [w for w in CANDIDATE_WINDOWS if w not in state["tried"]]
-    if not remaining:
-        remaining = [random.randint(3, 800)]
+class RuntimeContext:
+    """Non-serialized, closure-captured context shared across node calls
+    within one process — deliberately kept OUT of ResearchState."""
 
-    window = remaining[0]
-    backend: LLMBackend = state["backend"]
-    llm_mode = backend.mode_label
-
-    if backend.is_live and state["history"]:
-        history_summary = json.dumps(
-            [{"window": h["window"], "test_hit_rate": h["test"]["hit_rate"],
-              "test_p": h["test"]["p_value"], "test_n": h["test"]["n"]}
-             for h in state["history"]],
-        )
-        prompt = (
-            "You are proposing the next lookback window (an integer number of "
-            "trades, between 3 and 800) to backtest for an order-flow-imbalance "
-            f"signal. Windows already tried, with their out-of-sample results: "
-            f"{history_summary}. Candidate windows not yet tried: {remaining}. "
-            "Reply with ONLY one integer: the single most promising untried "
-            "window to test next, reasoning about where the results so far "
-            "suggest a real signal might live."
-        )
-        result = backend.complete(prompt, max_tokens=32)
-        llm_mode = result.mode
-        state["llm_calls"].append({"node": "propose", "iteration": state["iteration"],
-                                    "mode": result.mode, "latency_ms": result.latency_ms,
-                                    "prompt_chars": result.prompt_chars,
-                                    "response_chars": result.response_chars})
-        digits = "".join(ch for ch in result.text if ch.isdigit())
-        if digits:
-            parsed = int(digits)
-            if parsed in remaining:
-                window = parsed
-
-    state["candidate_window"] = window
-    state["tried"].append(window)
-    state["llm_judge_mode"] = llm_mode
-    return state
+    def __init__(self, imbalance, price, backend: LLMBackend):
+        self.imbalance = imbalance
+        self.price = price
+        self.backend = backend
 
 
-def backtest_node(state: ResearchState) -> dict:
-    # Cheap: sweeps the proposed smoothing window over the already-computed,
-    # engine-derived (imbalance, price) arrays. The expensive part — actually
-    # replaying trades through the real C++ engine — happened once in main(),
-    # not here and not per-iteration.
-    result = backtest_engine_signal(state["imbalance"], state["price"],
-                                     state["candidate_window"], HORIZON)
-    state["backtest_result"] = result
-    return state
+def make_propose_node(runtime: RuntimeContext):
+    def propose_node(state: ResearchState) -> dict:
+        state["iteration"] += 1
+        remaining = [w for w in CANDIDATE_WINDOWS if w not in state["tried"]]
+        if not remaining:
+            remaining = [random.randint(3, 800)]
+
+        window = remaining[0]
+        proposal_reasoning = "[deterministic] next untried candidate window"
+        backend = runtime.backend
+        llm_mode = backend.mode_label
+
+        if backend.is_live and state["history"]:
+            history_summary = json.dumps(
+                [{"window": h["window"], "test_hit_rate": h["test"]["hit_rate"],
+                  "test_p": h["test"]["p_value"], "test_n": h["test"]["n"]}
+                 for h in state["history"]],
+            )
+            prompt = (
+                "You are proposing the next EMA smoothing window (an integer, 3-800) "
+                "to backtest for a book-imbalance signal. Windows already tried, with "
+                f"their out-of-sample results: {history_summary}. Candidate windows "
+                f"not yet tried: {remaining}. "
+                "Respond with ONLY a JSON object matching this exact schema, no other "
+                'text: {"window": <int, must be one of the not-yet-tried candidates>, '
+                '"reasoning": "<one sentence, grounded in the results above>"}'
+            )
+            result = backend.complete(prompt, max_tokens=120)
+            llm_mode = result.mode
+            state["llm_calls"].append({"node": "propose", "iteration": state["iteration"],
+                                        "mode": result.mode, "latency_ms": result.latency_ms,
+                                        "prompt_chars": result.prompt_chars,
+                                        "response_chars": result.response_chars})
+            proposal = parse_signal_proposal(result.text)
+            if proposal is not None and proposal.window in remaining:
+                window = proposal.window
+                proposal_reasoning = proposal.reasoning
+            elif proposal is not None:
+                proposal_reasoning = (f"[schema-valid but window {proposal.window} wasn't in "
+                                       f"the untried set; used deterministic fallback instead]")
+            else:
+                proposal_reasoning = ("[LLM response failed schema validation; used "
+                                       "deterministic fallback]")
+
+        state["candidate_window"] = window
+        state["proposal_reasoning"] = proposal_reasoning
+        state["tried"].append(window)
+        state["llm_judge_mode"] = llm_mode
+        return state
+    return propose_node
 
 
-def judge_node(state: ResearchState) -> dict:
-    result = state["backtest_result"]
-    test = result["test"]
-    backend: LLMBackend = state["backend"]
+def make_backtest_node(runtime: RuntimeContext):
+    def backtest_node(state: ResearchState) -> dict:
+        # Cheap: sweeps the proposed smoothing window over the already-computed,
+        # engine-derived (imbalance, price) arrays. The expensive part —
+        # actually replaying trades through the real C++ engine — happened
+        # once in main(), not here and not per-iteration.
+        result = backtest_engine_signal(runtime.imbalance, runtime.price,
+                                         state["candidate_window"], HORIZON)
+        state["backtest_result"] = result
+        return state
+    return backtest_node
 
-    if backend.is_live:
-        prompt = (
-            "You are interpreting a quant signal backtest result. Ground your "
-            "answer ONLY in these numbers, do not invent anything: "
-            f"window={result['window']} trades, horizon={result['horizon']} trades, "
-            f"train={result['train']}, held-out test={test}. "
-            "In 2-3 sentences: is this a promising, borderline, or unpromising "
-            "result, and why? Note explicitly if the sample size is too small to "
-            "trust, or if train/test results diverge in a way that suggests "
-            "overfitting."
-        )
-        llm_result = backend.complete(prompt, max_tokens=200)
-        state["llm_calls"].append({"node": "judge", "iteration": state["iteration"],
-                                    "mode": llm_result.mode, "latency_ms": llm_result.latency_ms,
-                                    "prompt_chars": llm_result.prompt_chars,
-                                    "response_chars": llm_result.response_chars})
-        if llm_result.mode != "stub_call_failed" and llm_result.text:
-            state["judge_rationale"] = llm_result.text
-            return state
-        print(f"  [judge] live call failed ({llm_result.text}), falling back to stub summary",
-              file=sys.stderr)
 
-    n = test["n"]
-    hr = test["hit_rate"]
-    p = test["p_value"]
-    if n < MIN_TEST_SAMPLES:
-        rationale = f"[stub] Only {n} out-of-sample samples (< {MIN_TEST_SAMPLES}) — too few to trust."
-    elif hr is None or p is None:
-        rationale = "[stub] No valid out-of-sample predictions for this window."
-    else:
-        rationale = (f"[stub] Held-out hit rate {hr:.1%} on {n} samples, p={p:.4f} "
-                      f"vs 50% chance baseline.")
-    state["judge_rationale"] = rationale
-    return state
+def make_judge_node(runtime: RuntimeContext):
+    def judge_node(state: ResearchState) -> dict:
+        result = state["backtest_result"]
+        test = result["test"]
+        econ = result["test_economics"]
+        backend = runtime.backend
+
+        if backend.is_live:
+            prompt = (
+                "You are interpreting a quant signal backtest result. Ground your "
+                "answer ONLY in these numbers, do not invent anything: "
+                f"window={result['window']} trades, horizon={result['horizon']} trades, "
+                f"train={result['train']}, held-out test={test}, "
+                f"economics after modeled trading cost={econ}. "
+                "Respond with ONLY a JSON object matching this exact schema, no other "
+                'text: {"assessment": "promising" | "borderline" | "unpromising", '
+                '"rationale": "<2-3 sentences, note explicitly if the sample size is '
+                "too small to trust, if train/test results diverge (overfitting), or "
+                'if the economic result reverses the statistical one>", '
+                '"sample_size_concern": true | false}'
+            )
+            llm_result = backend.complete(prompt, max_tokens=300)
+            state["llm_calls"].append({"node": "judge", "iteration": state["iteration"],
+                                        "mode": llm_result.mode, "latency_ms": llm_result.latency_ms,
+                                        "prompt_chars": llm_result.prompt_chars,
+                                        "response_chars": llm_result.response_chars})
+            verdict = parse_judge_verdict(llm_result.text)
+            if verdict is not None:
+                state["judge_rationale"] = f"[{verdict.assessment}] {verdict.rationale}"
+                return state
+            if llm_result.mode == "stub_call_failed":
+                print(f"  [judge] live call failed ({llm_result.text}), falling back to stub",
+                      file=sys.stderr)
+            else:
+                print("  [judge] LLM response failed schema validation, falling back to stub",
+                      file=sys.stderr)
+
+        n = test["n"]
+        hr = test["hit_rate"]
+        p = test["p_value"]
+        if n < MIN_TEST_SAMPLES:
+            rationale = (f"[stub] Only {n} out-of-sample samples (< {MIN_TEST_SAMPLES}) — "
+                         "too few to trust.")
+        elif hr is None or p is None:
+            rationale = "[stub] No valid out-of-sample predictions for this window."
+        else:
+            ev = econ.get("ev_per_trade_dollars")
+            ev_str = f", EV/trade after cost=${ev:.2f}" if ev is not None else ""
+            rationale = (f"[stub] Held-out hit rate {hr:.1%} on {n} samples, p={p:.4f} "
+                          f"vs 50% chance baseline{ev_str}.")
+        state["judge_rationale"] = rationale
+        return state
+    return judge_node
 
 
 MIN_RATIONALE_CHARS = 20  # a real guardrail is trivial to satisfy with an empty/garbage string;
@@ -244,11 +286,14 @@ def guardrail_node(state: ResearchState) -> dict:
     has_rationale = bool(rationale) and len(rationale) >= MIN_RATIONALE_CHARS \
         and not rationale.startswith("[call_failed")
 
-    promoted = statistically_significant and economically_significant and has_rationale
+    # Auto-eligible = every code-computed gate passed. This is NOT the final
+    # promotion decision — that requires human sign-off in approval_node.
+    auto_eligible = statistically_significant and economically_significant and has_rationale
 
-    record = {
+    state["gate_result"] = {
         "iteration": iteration,
         "window": result["window"],
+        "proposal_reasoning": state["proposal_reasoning"],
         "horizon": result["horizon"],
         "train": result["train"],
         "test": test,
@@ -257,24 +302,59 @@ def guardrail_node(state: ResearchState) -> dict:
         "statistically_significant": statistically_significant,
         "economically_significant": economically_significant,
         "has_rationale": has_rationale,
-        "promoted": promoted,
+        "auto_eligible": auto_eligible,
         "llm_judge_mode": state["llm_judge_mode"],
         "judge_rationale": rationale,
-        "timestamp": time.time(),
     }
+    return state
+
+
+def approval_node(state: ResearchState) -> dict:
+    """Real human-in-the-loop gate (LangGraph `interrupt`), not a CLI hack.
+
+    If a candidate cleared every automated gate in guardrail_node, execution
+    PAUSES here via `interrupt()` and the graph state is checkpointed. The
+    driving loop in main() detects the pause, obtains an approval decision
+    (interactively, or via --auto-approve for scripted/CI runs — see main()),
+    and resumes the graph with that decision via `Command(resume=...)`. Only
+    then does `interrupt()` return and this function continue. A candidate
+    that fails the automated gates never reaches this pause at all — the
+    human is only asked to review candidates that already survived the code
+    guardrails, mirroring how the "trust the guardrails, not the agent"
+    principle also applies to the human reviewer: the code narrows the field,
+    a person makes the final call, only on real candidates.
+    """
+    gate = state["gate_result"]
+    iteration = gate["iteration"]
+
+    if not gate["auto_eligible"]:
+        decision = {"approved": False, "reviewer": "n/a (did not clear automated gates)"}
+    else:
+        decision = interrupt({
+            "action": "approve_signal_promotion",
+            "window": gate["window"],
+            "test": gate["test"],
+            "test_economics": gate["test_economics"],
+            "judge_rationale": gate["judge_rationale"],
+        })
+
+    promoted = bool(gate["auto_eligible"] and decision.get("approved"))
+
+    record = {**gate, "promoted": promoted, "human_decision": decision, "timestamp": time.time()}
     state["history"].append(record)
 
     with open(state["log_path"], "a") as f:
         f.write(json.dumps(record) + "\n")
 
-    status = "PROMOTED" if promoted else "rejected"
-    gates = (f"stat={statistically_significant} econ={economically_significant} "
-             f"rationale={has_rationale}")
-    ev = economics.get("ev_per_trade_dollars")
+    status = "PROMOTED" if promoted else ("awaiting/rejected by human" if gate["auto_eligible"]
+                                           else "rejected")
+    gates = (f"stat={gate['statistically_significant']} econ={gate['economically_significant']} "
+             f"rationale={gate['has_rationale']}")
+    ev = gate["test_economics"].get("ev_per_trade_dollars")
     ev_str = f"{ev:.4f}" if ev is not None else "n/a"
-    print(f"[{iteration}/{state['max_iterations']}] window={result['window']:>4} "
-          f"test_n={test['n']:>6} hit_rate={test['hit_rate']} "
-          f"ev_per_trade=${ev_str} -> {status} ({gates}) [{state['llm_judge_mode']}]")
+    print(f"[{iteration}/{state['max_iterations']}] window={gate['window']:>4} "
+          f"test_n={gate['test']['n']:>6} hit_rate={gate['test']['hit_rate']} "
+          f"ev_per_trade=${ev_str} -> {status} ({gates}) [{gate['llm_judge_mode']}]")
     return state
 
 
@@ -282,18 +362,54 @@ def route(state: ResearchState) -> str:
     return "propose" if state["iteration"] < state["max_iterations"] else END
 
 
-def build_graph():
+def build_graph(runtime: RuntimeContext):
     graph = StateGraph(ResearchState)
-    graph.add_node("propose", propose_node)
-    graph.add_node("backtest", backtest_node)
-    graph.add_node("judge", judge_node)
+    graph.add_node("propose", make_propose_node(runtime))
+    graph.add_node("backtest", make_backtest_node(runtime))
+    graph.add_node("judge", make_judge_node(runtime))
     graph.add_node("guardrail", guardrail_node)
+    graph.add_node("approval", approval_node)
     graph.set_entry_point("propose")
     graph.add_edge("propose", "backtest")
     graph.add_edge("backtest", "judge")
     graph.add_edge("judge", "guardrail")
-    graph.add_conditional_edges("guardrail", route, {"propose": "propose", END: END})
-    return graph.compile()
+    graph.add_edge("guardrail", "approval")
+    graph.add_conditional_edges("approval", route, {"propose": "propose", END: END})
+    # A checkpointer is required for interrupt()/Command(resume=...) to work —
+    # it's what lets the graph pause mid-run and resume later with new input.
+    return graph.compile(checkpointer=MemorySaver())
+
+
+def resolve_approval(request: dict, auto_approve: bool) -> dict:
+    """Resolves one human-in-the-loop interrupt payload into a decision dict.
+
+    Three paths, in priority order:
+      1. --auto-approve was passed: approve, tagged so the log never confuses
+         this with a real human's judgment.
+      2. Interactive terminal (stdin is a TTY) and no --auto-approve: actually
+         ask, and wait for a real y/n answer.
+      3. Non-interactive and no --auto-approve: reject by default. Silently
+         approving a signal promotion in an unattended batch job is exactly
+         the failure mode human-in-the-loop exists to prevent.
+    """
+    print(f"\n=== HUMAN APPROVAL REQUESTED ===\n"
+          f"window={request['window']}  hit_rate={request['test']['hit_rate']}  "
+          f"n={request['test']['n']}\n"
+          f"EV/trade after cost=${request['test_economics'].get('ev_per_trade_dollars')}\n"
+          f"judge rationale: {request['judge_rationale']}\n")
+
+    if auto_approve:
+        print("--auto-approve set: approving.\n")
+        return {"approved": True, "reviewer": "auto_approve_flag"}
+
+    if sys.stdin.isatty():
+        answer = input("Approve promotion? [y/N]: ").strip().lower()
+        approved = answer in ("y", "yes")
+        return {"approved": approved, "reviewer": "interactive_human"}
+
+    print("Non-interactive session and no --auto-approve: rejecting by default "
+          "(safe default, see resolve_approval docstring).\n")
+    return {"approved": False, "reviewer": "non_interactive_default_reject"}
 
 
 def main() -> None:
@@ -302,6 +418,11 @@ def main() -> None:
     parser.add_argument("--iterations", type=int, default=15)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--log", default="research/research_log.jsonl")
+    parser.add_argument("--auto-approve", action="store_true",
+                         help="Auto-approve any candidate that clears the automated gates, "
+                              "for scripted/CI runs. Without this flag: prompts interactively "
+                              "if stdin is a TTY, otherwise defaults to reject (safe default — "
+                              "never silently approves a promotion in an unattended run).")
     args = parser.parse_args()
 
     random.seed(args.seed)
@@ -331,23 +452,37 @@ def main() -> None:
     Path(args.log).parent.mkdir(parents=True, exist_ok=True)
     Path(args.log).write_text("")  # fresh log each run, for reproducibility
 
-    app = build_graph()
+    runtime = RuntimeContext(imbalance=replay["imbalance"], price=replay["price"], backend=backend)
+    app = build_graph(runtime)
     initial_state: ResearchState = {
         "iteration": 0,
         "max_iterations": args.iterations,
         "tried": [],
         "history": [],
         "candidate_window": 0,
+        "proposal_reasoning": "",
         "backtest_result": {},
+        "gate_result": {},
         "judge_rationale": "",
         "llm_judge_mode": backend.mode_label,
-        "imbalance": replay["imbalance"],
-        "price": replay["price"],
         "log_path": args.log,
-        "backend": backend,
         "llm_calls": [],
     }
-    final_state = app.invoke(initial_state, config={"recursion_limit": args.iterations * 6 + 10})
+    thread_config = {"recursion_limit": args.iterations * 6 + 10,
+                      "configurable": {"thread_id": f"signal-agent-{int(time.time())}"}}
+
+    payload = initial_state
+    final_state = None
+    while True:
+        result = app.invoke(payload, config=thread_config)
+        pending_interrupts = result.get("__interrupt__")
+        if not pending_interrupts:
+            final_state = result
+            break
+
+        approval_request = pending_interrupts[0].value
+        decision = resolve_approval(approval_request, auto_approve=args.auto_approve)
+        payload = Command(resume=decision)
 
     history = final_state["history"]
     promoted = [h for h in history if h["promoted"]]
