@@ -7,3 +7,6 @@ __pycache__/
 *.pyc
 .DS_Store
 research/.venv/
+research/ci_smoke_log.jsonl
+python/build/
+python/*.so
