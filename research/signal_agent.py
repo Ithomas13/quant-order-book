@@ -12,10 +12,12 @@ Honesty notes (read before quoting this on a resume):
     data, computed in plain Python/pandas, independent of the LLM entirely.
     This is the "trust the guardrails, not the agent" principle from the
     project plan, actually implemented, not just described.
-  - If ANTHROPIC_API_KEY is not set, the propose/judge steps fall back to a
-    deterministic, clearly-labeled stub (see `llm_judge_mode` in every log
-    record) so the loop still runs and produces real, honest results without
-    a live API call. Set ANTHROPIC_API_KEY to run it with a real LLM.
+  - LLM backend priority (see research/llm_backend.py): Anthropic if
+    ANTHROPIC_API_KEY is set, else a local Ollama server if one is reachable
+    at OLLAMA_HOST (default http://localhost:11434), else a deterministic
+    stub. Every log record's `llm_judge_mode` field says exactly which one
+    produced it (`live_anthropic:<model>`, `live_ollama:<model>`, or
+    `stub`/`stub_call_failed`) — never assume which backend a given run used.
   - The backtest here is a standalone Python/pandas computation over the same
     real Binance CSV the C++ engine replays (see bench/csv_replay.hpp) — it
     does not yet call the compiled C++ engine directly. Wiring this through
@@ -36,7 +38,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import random
 import sys
 import time
@@ -46,6 +47,8 @@ from typing import TypedDict
 import pandas as pd
 
 from langgraph.graph import StateGraph, END
+
+from llm_backend import LLMBackend
 
 MIN_TEST_SAMPLES = 200
 HORIZON = 50  # trades ahead used to define the forward-looking label
@@ -151,7 +154,8 @@ class ResearchState(TypedDict):
     llm_judge_mode: str
     df: object
     log_path: str
-    client: object
+    backend: object
+    llm_calls: list
 
 
 def propose_node(state: ResearchState) -> dict:
@@ -161,39 +165,35 @@ def propose_node(state: ResearchState) -> dict:
         remaining = [random.randint(3, 800)]
 
     window = remaining[0]
-    llm_mode = "stub_no_api_key"
-    client = state.get("client")
-    if client is not None and state["history"]:
-        try:
-            history_summary = json.dumps(
-                [{"window": h["window"], "test_hit_rate": h["test"]["hit_rate"],
-                  "test_p": h["test"]["p_value"], "test_n": h["test"]["n"]}
-                 for h in state["history"]],
-            )
-            msg = client.messages.create(
-                model="claude-haiku-4-5-20251001",
-                max_tokens=64,
-                messages=[{
-                    "role": "user",
-                    "content": (
-                        "You are proposing the next lookback window (an integer number of "
-                        "trades, between 3 and 800) to backtest for an order-flow-imbalance "
-                        f"signal. Windows already tried, with their out-of-sample results: "
-                        f"{history_summary}. Candidate windows not yet tried: {remaining}. "
-                        "Reply with ONLY one integer: the single most promising untried "
-                        "window to test next, reasoning about where the results so far "
-                        "suggest a real signal might live."
-                    ),
-                }],
-            )
-            text = msg.content[0].text.strip()
-            parsed = int("".join(ch for ch in text if ch.isdigit() or ch == "-"))
+    backend: LLMBackend = state["backend"]
+    llm_mode = backend.mode_label
+
+    if backend.is_live and state["history"]:
+        history_summary = json.dumps(
+            [{"window": h["window"], "test_hit_rate": h["test"]["hit_rate"],
+              "test_p": h["test"]["p_value"], "test_n": h["test"]["n"]}
+             for h in state["history"]],
+        )
+        prompt = (
+            "You are proposing the next lookback window (an integer number of "
+            "trades, between 3 and 800) to backtest for an order-flow-imbalance "
+            f"signal. Windows already tried, with their out-of-sample results: "
+            f"{history_summary}. Candidate windows not yet tried: {remaining}. "
+            "Reply with ONLY one integer: the single most promising untried "
+            "window to test next, reasoning about where the results so far "
+            "suggest a real signal might live."
+        )
+        result = backend.complete(prompt, max_tokens=32)
+        llm_mode = result.mode
+        state["llm_calls"].append({"node": "propose", "iteration": state["iteration"],
+                                    "mode": result.mode, "latency_ms": result.latency_ms,
+                                    "prompt_chars": result.prompt_chars,
+                                    "response_chars": result.response_chars})
+        digits = "".join(ch for ch in result.text if ch.isdigit())
+        if digits:
+            parsed = int(digits)
             if parsed in remaining:
                 window = parsed
-                llm_mode = "live_anthropic"
-        except Exception as exc:  # never let a flaky API call break the research loop
-            print(f"  [propose] LLM call failed, falling back to deterministic pick: {exc}",
-                  file=sys.stderr)
 
     state["candidate_window"] = window
     state["tried"].append(window)
@@ -210,32 +210,29 @@ def backtest_node(state: ResearchState) -> dict:
 def judge_node(state: ResearchState) -> dict:
     result = state["backtest_result"]
     test = result["test"]
-    client = state.get("client")
+    backend: LLMBackend = state["backend"]
 
-    if client is not None:
-        try:
-            msg = client.messages.create(
-                model="claude-haiku-4-5-20251001",
-                max_tokens=200,
-                messages=[{
-                    "role": "user",
-                    "content": (
-                        "You are interpreting a quant signal backtest result. Ground your "
-                        "answer ONLY in these numbers, do not invent anything: "
-                        f"window={result['window']} trades, horizon={result['horizon']} trades, "
-                        f"train={result['train']}, held-out test={test}. "
-                        "In 2-3 sentences: is this a promising, borderline, or unpromising "
-                        "result, and why? Note explicitly if the sample size is too small to "
-                        "trust, or if train/test results diverge in a way that suggests "
-                        "overfitting."
-                    ),
-                }],
-            )
-            state["judge_rationale"] = msg.content[0].text.strip()
+    if backend.is_live:
+        prompt = (
+            "You are interpreting a quant signal backtest result. Ground your "
+            "answer ONLY in these numbers, do not invent anything: "
+            f"window={result['window']} trades, horizon={result['horizon']} trades, "
+            f"train={result['train']}, held-out test={test}. "
+            "In 2-3 sentences: is this a promising, borderline, or unpromising "
+            "result, and why? Note explicitly if the sample size is too small to "
+            "trust, or if train/test results diverge in a way that suggests "
+            "overfitting."
+        )
+        llm_result = backend.complete(prompt, max_tokens=200)
+        state["llm_calls"].append({"node": "judge", "iteration": state["iteration"],
+                                    "mode": llm_result.mode, "latency_ms": llm_result.latency_ms,
+                                    "prompt_chars": llm_result.prompt_chars,
+                                    "response_chars": llm_result.response_chars})
+        if llm_result.mode != "stub_call_failed" and llm_result.text:
+            state["judge_rationale"] = llm_result.text
             return state
-        except Exception as exc:
-            print(f"  [judge] LLM call failed, falling back to deterministic summary: {exc}",
-                  file=sys.stderr)
+        print(f"  [judge] live call failed ({llm_result.text}), falling back to stub summary",
+              file=sys.stderr)
 
     n = test["n"]
     hr = test["hit_rate"]
@@ -323,18 +320,16 @@ def main() -> None:
     df = load_trades(args.csv)
     print(f"Loaded {len(df)} real trades from {args.csv}\n")
 
-    client = None
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if api_key:
-        try:
-            import anthropic
-            client = anthropic.Anthropic(api_key=api_key)
-            print("ANTHROPIC_API_KEY found — running with a live LLM for propose/judge steps.\n")
-        except Exception as exc:
-            print(f"Anthropic client init failed ({exc}); running in stub mode.\n", file=sys.stderr)
+    backend = LLMBackend()
+    if backend.mode_label.startswith("live_anthropic"):
+        print(f"ANTHROPIC_API_KEY found — running live via {backend.mode_label}.\n")
+    elif backend.mode_label.startswith("live_ollama"):
+        print(f"No ANTHROPIC_API_KEY, but local Ollama is reachable — "
+              f"running live via {backend.mode_label}.\n")
     else:
-        print("No ANTHROPIC_API_KEY set — running in deterministic stub mode "
-              "(see docstring). Every log record's llm_judge_mode field says so.\n")
+        print("No ANTHROPIC_API_KEY and no reachable Ollama server — running in "
+              "deterministic stub mode (see docstring). Every log record's "
+              "llm_judge_mode field says so.\n")
 
     Path(args.log).parent.mkdir(parents=True, exist_ok=True)
     Path(args.log).write_text("")  # fresh log each run, for reproducibility
@@ -348,10 +343,11 @@ def main() -> None:
         "candidate_window": 0,
         "backtest_result": {},
         "judge_rationale": "",
-        "llm_judge_mode": "stub_no_api_key",
+        "llm_judge_mode": backend.mode_label,
         "df": df,
         "log_path": args.log,
-        "client": client,
+        "backend": backend,
+        "llm_calls": [],
     }
     final_state = app.invoke(initial_state, config={"recursion_limit": args.iterations * 6 + 10})
 
@@ -364,6 +360,12 @@ def main() -> None:
         print(f"Best promoted candidate: window={best['window']}, "
               f"test hit_rate={best['test']['hit_rate']:.4f} on {best['test']['n']} samples, "
               f"p={best['test']['p_value']:.6f}")
+    calls = final_state["llm_calls"]
+    live_calls = [c for c in calls if c["mode"].startswith("live_")]
+    if calls:
+        total_latency = sum(c["latency_ms"] for c in calls)
+        print(f"LLM calls: {len(calls)} ({len(live_calls)} live), "
+              f"total latency {total_latency:.0f}ms")
     print(f"Full log: {args.log}")
 
 

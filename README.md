@@ -80,11 +80,17 @@ full L2/L3 book reconstruction).
 
 ### V1 agentic research loop
 
-15 order-flow-imbalance lookback windows tested against 502,015 deduplicated real trade events
-(see [Honesty Notes](#honesty-notes-read-this) for why deduplicated), all passing a
+8-15 order-flow-imbalance lookback windows tested per run against 502,015 deduplicated real trade
+events (see [Honesty Notes](#honesty-notes-read-this) for why deduplicated), all passing a
 Bonferroni-corrected out-of-sample significance test — held-out hit rates ranged 50.4%-62.5%
 across windows, with shorter windows showing a stronger (and more Bonferroni-robust) edge.
-Full run log: [`research/research_log.jsonl`](research/research_log.jsonl).
+Propose/judge steps ran live against a **local Ollama model** (`llama3.1:8b`, real HTTP calls, real
+latency — 29 live calls in one 15-window run). The propose step genuinely parses and can act on the
+model's output (verified in a separate 8-window run where it chose window=50 second, deviating from
+the deterministic default order), though across the full 15-window run it mostly reproduced the
+deterministic ordering — an honest observation about how much a small 8B local model actually
+steers this search, not a claim that it reliably overrides the default every time. Full run log:
+[`research/research_log.jsonl`](research/research_log.jsonl).
 
 ## Honesty Notes (Read This)
 
@@ -96,10 +102,16 @@ scope and its limits.
   Python/pandas computation over the same real Binance data the C++ replay benchmark uses. Wiring
   the two together via `pybind11` is planned (Roadmap Phase 4), not done. Don't describe V1 as
   "the agent backtests against the C++ engine" — it doesn't yet.
-- **The LLM propose/judge steps ran in a deterministic stub mode**, because no `ANTHROPIC_API_KEY`
-  was set when this was built. The Anthropic integration is real, functional code (see
-  `research/signal_agent.py`) — set the env var and rerun to use a live LLM. Every record in
-  `research_log.jsonl` has an `llm_judge_mode` field so it's never ambiguous which mode produced it.
+- **LLM backend priority: Anthropic (if `ANTHROPIC_API_KEY` set) → local Ollama (if reachable) →
+  deterministic stub** (`research/llm_backend.py`). No Anthropic key was available while building
+  this, so committed runs used a local Ollama model (`llama3.1:8b`) live over HTTP — real calls,
+  real latency, real (if imperfect) reasoning, not a mock. One observed judge-quality issue worth
+  disclosing: the 8B local model once called a 132,266-sample test set "relatively small" — small
+  local models can misjudge statistical scale even when grounded in real numbers, which is a
+  concrete, first-hand reason the eval harness in Roadmap Phase 7 (calibrating the judge against
+  the code guardrail's actual verdict) matters rather than being a box-checking exercise. Every
+  record in `research_log.jsonl` / `llm_calls` has a mode field naming exactly which backend and
+  model produced it — never assume.
 - **A real methodology bug was found and fixed while building this**, and it's left documented
   rather than scrubbed from history: 42% of raw trade rows share the exact same microsecond
   timestamp as the previous row (one aggressive order sweeping several price levels, printed as
@@ -130,9 +142,14 @@ make all
 # 2. Run the AI v1 research loop
 python3 -m venv research/.venv
 research/.venv/bin/pip install -r research/requirements.txt
+# Uses Anthropic if ANTHROPIC_API_KEY is set, else a local Ollama server if
+# reachable (e.g. `ollama pull llama3.1:8b && ollama serve`), else a stub —
+# see research/llm_backend.py. No manual switch needed.
 research/.venv/bin/python research/signal_agent.py \
     --csv data/BTCUSDT-aggTrades-2026-07-10.csv --iterations 15
-# optional: export ANTHROPIC_API_KEY=... first to use a live LLM instead of the stub
+
+# 3. Fast end-to-end check (build + tests + smoke-scale bench + smoke-scale agent run)
+./scripts/ci.sh
 ```
 
 ## Roadmap
