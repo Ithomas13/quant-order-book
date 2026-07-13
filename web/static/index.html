@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>quant-order-book — dashboard</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header class="hero">
+    <h1>quant-order-book</h1>
+    <p class="tagline">
+      A low-latency C++ limit order book and matching engine, plus an agentic research loop
+      (LangGraph + real local LLM) that proposes and backtests trading signals against the real
+      engine — gated by a statistical + economic + human-in-the-loop guardrail, not the LLM's
+      opinion. Every number on this page is either a committed, reproducible result or a benchmark
+      you can trigger to run live, right now, below.
+    </p>
+    <div class="badges" id="badges">
+      <span class="badge"><span class="dot"></span>31/31 correctness checks</span>
+      <span class="badge"><span class="dot"></span>865K real trades replayed</span>
+      <span class="badge"><span class="dot"></span>real local LLM (Ollama)</span>
+      <span class="badge"><span class="dot"></span>real MCP + HITL, both tested</span>
+    </div>
+  </header>
+
+  <section>
+    <h2 class="section-title">Overview</h2>
+    <div class="stat-grid" id="overview-tiles">
+      <div class="stat-tile"><div class="label">Loading…</div></div>
+    </div>
+  </section>
+
+  <section class="two-col">
+    <div class="card">
+      <h2 class="section-title">Guardrail funnel — 15-window research run</h2>
+      <div id="funnel"></div>
+    </div>
+    <div class="card">
+      <h2 class="section-title">Judge eval (golden dataset)</h2>
+      <div id="eval-panel"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2 class="section-title">Latency by agent step (full 15-window run, 75 spans)</h2>
+    <div id="latency-chart" class="bar-chart"></div>
+  </section>
+
+  <section class="card">
+    <h2 class="section-title">Signal research results</h2>
+    <div class="table-scroll">
+      <table class="data-table" id="research-table">
+        <thead>
+          <tr>
+            <th>Window</th><th>Test N</th><th>Hit rate</th><th>EV/trade</th>
+            <th>Statistical</th><th>Economic</th><th>Promoted</th><th>LLM mode</th>
+          </tr>
+        </thead>
+        <tbody><tr><td colspan="8" class="loading-text">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2 class="section-title">Run a live benchmark right now</h2>
+    <p style="color:var(--text-secondary); font-size:13.5px; margin-top:-4px;">
+      This calls the actual compiled C++ engine (<code>build/bench_engine</code>) as a subprocess
+      and returns fresh, real numbers — not the cached results above.
+    </p>
+    <div class="live-panel">
+      <div class="live-controls">
+        <div class="field">
+          <label for="n-input">Orders (synthetic)</label>
+          <input id="n-input" type="number" value="200000" min="1000" max="2000000" step="10000">
+        </div>
+        <button class="run-btn" id="run-btn">Run benchmark</button>
+      </div>
+    </div>
+    <div id="live-results" class="live-results"></div>
+  </section>
+
+  <section class="card">
+    <h2 class="section-title">Honesty notes</h2>
+    <ul class="honesty-list">
+      <li><strong>All 15 candidates were statistically significant but 0 survived the economic
+        (transaction-cost) guardrail.</strong> That's the guardrail working as intended, not a
+        failed experiment — see the funnel above.</li>
+      <li><strong>The judge eval pass rate (20-40%) is genuinely non-deterministic</strong> across
+        runs — Ollama's local sampling isn't fully deterministic even at low temperature. It's
+        reported as a range on purpose, not a single cherry-picked number.</li>
+      <li><strong>This is not a trading strategy result.</strong> No PnL, slippage, or execution
+        simulation exists — this is signal-research tooling with a real economic-significance
+        floor, not a backtested strategy.</li>
+      <li><strong>The MCP server is a separate, external interface</strong> — the LangGraph loop
+        calls the engine in-process directly; MCP is for other agent hosts, tested independently.</li>
+      <li>Full writeup, methodology, and caveats: see the project
+        <a href="https://github.com" id="readme-link" style="color:var(--series-1);">README</a>
+        (update this link once pushed).</li>
+    </ul>
+  </section>
+
+  <footer class="foot">
+    quant-order-book — C++ matching engine + agentic quant research platform.
+    Dashboard served by <code>web/server.py</code>, reading committed evidence files directly
+    from the repo. Nothing on this page is hand-typed data.
+  </footer>
+
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

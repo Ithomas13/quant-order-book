@@ -10,24 +10,24 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 pass() { echo "  [PASS] $1"; }
 fail() { echo "  [FAIL] $1"; exit 1; }
 
-echo "== 1/8 C++ build =="
+echo "== 1/9 C++ build =="
 make clean >/dev/null
 make all
 pass "C++ build"
 
 echo
-echo "== 2/8 C++ correctness tests =="
+echo "== 2/9 C++ correctness tests =="
 ./build/test_order_book || fail "correctness tests"
 pass "correctness tests"
 
 echo
-echo "== 3/8 Benchmark smoke test (small N, just checking it runs and produces sane output) =="
+echo "== 3/9 Benchmark smoke test (small N, just checking it runs and produces sane output) =="
 SYNTH_OUT=$(./build/bench_engine synth 5000 1 0.3)
 echo "$SYNTH_OUT" | grep -q "allocator overflow allocs: 0" || fail "synthetic benchmark sanity"
 pass "synthetic benchmark smoke test"
 
 echo
-echo "== 4/8 Python bindings smoke test =="
+echo "== 4/9 Python bindings smoke test =="
 if [ -f "python/build_ext.sh" ] && [ -d "research/.venv" ]; then
     bash python/build_ext.sh >/dev/null
     research/.venv/bin/python python/test_bindings.py || fail "pybind11 bindings smoke test"
@@ -37,7 +37,7 @@ else
 fi
 
 echo
-echo "== 5/8 Human-in-the-loop interrupt/resume test (forced scenario, real LangGraph mechanics) =="
+echo "== 5/9 Human-in-the-loop interrupt/resume test (forced scenario, real LangGraph mechanics) =="
 if [ -f "research/test_hitl.py" ] && [ -d "research/.venv" ]; then
     research/.venv/bin/python research/test_hitl.py || fail "HITL interrupt/resume test"
     pass "HITL interrupt/resume test"
@@ -46,7 +46,7 @@ else
 fi
 
 echo
-echo "== 6/8 MCP server test (real stdio client/server round trip) =="
+echo "== 6/9 MCP server test (real stdio client/server round trip) =="
 if [ -f "research/test_mcp_server.py" ] && [ -d "research/.venv" ]; then
     TESTCSV="data/ci_smoke_trades.csv"
     if [ ! -f "$TESTCSV" ]; then
@@ -59,7 +59,7 @@ else
 fi
 
 echo
-echo "== 7/8 Agent loop smoke test (tiny run, real code path, not full-scale) =="
+echo "== 7/9 Agent loop smoke test (tiny run, real code path, not full-scale) =="
 if [ -d "research/.venv" ] && [ -f "research/signal_agent.py" ]; then
     TESTCSV="data/ci_smoke_trades.csv"
     if [ ! -f "$TESTCSV" ]; then
@@ -74,12 +74,22 @@ else
 fi
 
 echo
-echo "== 8/8 Judge eval harness (golden dataset, informational — does not gate on LLM reasoning quality) =="
+echo "== 8/9 Judge eval harness (golden dataset, informational — does not gate on LLM reasoning quality) =="
 if [ -f "research/eval_judge.py" ] && [ -d "research/.venv" ]; then
     research/.venv/bin/python research/eval_judge.py || fail "judge eval harness failed to run"
     pass "judge eval harness ran (see pass rate above — informational, not a hard gate)"
 else
     echo "  [SKIP] judge eval harness not present yet"
+fi
+
+echo
+echo "== 9/9 Dashboard API test (in-process, includes a real live-benchmark subprocess call) =="
+if [ -f "web/test_server.py" ] && [ -d "research/.venv" ]; then
+    research/.venv/bin/pip show fastapi >/dev/null 2>&1 || research/.venv/bin/pip install --quiet -r web/requirements.txt
+    research/.venv/bin/python web/test_server.py || fail "dashboard API test"
+    pass "dashboard API test"
+else
+    echo "  [SKIP] dashboard not present yet"
 fi
 
 echo

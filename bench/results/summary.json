@@ -1,0 +1,62 @@
+{
+  "note": "Structured mirror of bench/results/summary.md and README.md — same real, measured numbers, no new figures. Ranges reflect genuine run-to-run variance on a shared dev laptop, not a single cherry-picked run. Regenerate via scripts/run_benchmarks.sh.",
+  "correctness": {
+    "checks_passed": 31,
+    "checks_total": 31
+  },
+  "allocator_benchmark": {
+    "description": "5M-order synthetic event stream, identical seed, HeapNodeAllocator vs PoolNodeAllocator — the allocator is the only variable changed.",
+    "throughput_ops_per_sec": {"naive": [10300000, 11200000], "pooled": [12900000, 13400000]},
+    "mean_latency_ns": {"naive": [75, 82], "pooled": [61, 64]},
+    "p99_latency_ns": {"naive": [250, 333], "pooled": [250, 250]},
+    "p999_latency_ns": {"naive": [790, 1000], "pooled": [334, 375]}
+  },
+  "real_data_replay_cpp": {
+    "description": "C++ engine (bench_engine) replaying 865,233 real Binance BTCUSDT aggTrades, 2026-07-10, against a seeded/replenished book.",
+    "events_replayed": 865233,
+    "matched_top_of_book": 464861,
+    "matched_pct": 53.7,
+    "throughput_orders_per_sec": 13100000,
+    "mean_latency_ns": [52, 53],
+    "p99_latency_ns": 500
+  },
+  "agent_engine_replay": {
+    "description": "Same Binance day, deduplicated (burst-collapsed) to independent trade events, replayed through the engine via pybind11 for the agent's book-imbalance feature series.",
+    "raw_events": 865233,
+    "deduplicated_events": 502015,
+    "collapsed_burst_rows": 363218,
+    "collapsed_pct": 42.0,
+    "matched_top_of_book_pct": 51.8,
+    "throughput_events_per_sec": 1025000
+  },
+  "agent_research_run": {
+    "description": "15-window book-imbalance EMA-smoothing sweep, three-gate guardrail (statistical + economic + rationale).",
+    "windows_tested": 15,
+    "statistically_significant": 15,
+    "economically_significant": 0,
+    "promoted": 0,
+    "hit_rate_range_pct": [50.7, 51.7],
+    "ev_per_trade_dollars_approx": -127.8,
+    "taker_fee_bps_per_side": 10.0,
+    "llm_calls": 29,
+    "llm_total_latency_ms": 26466,
+    "llm_backend": "live_ollama:llama3.1:8b"
+  },
+  "judge_eval": {
+    "description": "5 hand-labeled golden backtest results scored through the exact production call_judge() path.",
+    "cases_total": 5,
+    "pass_range": [1, 2],
+    "pass_pct_range": [20, 40],
+    "note": "Non-deterministic across runs (Ollama sampling); range, not a fixed number."
+  },
+  "trace_summary": {
+    "description": "Per-node span breakdown from the full 15-window run (75 spans).",
+    "nodes": [
+      {"name": "judge", "count": 15, "total_ms": 15132.3, "mean_ms": 1008.8, "max_ms": 1199.2},
+      {"name": "propose", "count": 15, "total_ms": 11337.0, "mean_ms": 755.8, "max_ms": 1118.9},
+      {"name": "backtest", "count": 15, "total_ms": 162.7, "mean_ms": 10.8, "max_ms": 15.1},
+      {"name": "approval", "count": 15, "total_ms": 7.5, "mean_ms": 0.5, "max_ms": 0.8},
+      {"name": "guardrail", "count": 15, "total_ms": 0.3, "mean_ms": 0.02, "max_ms": 0.1}
+    ]
+  }
+}

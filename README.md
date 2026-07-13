@@ -14,6 +14,11 @@ today) and **Roadmap** (planned, not yet built) on purpose — see
 value. Every number below can be regenerated with one command; see
 [Reproducing These Numbers](#reproducing-these-numbers).
 
+**Quickest way to see all of this at once:** a local dashboard
+(`web/server.py`) renders every result on this page — plus a button that
+executes the real compiled engine live and shows fresh numbers. See
+[Dashboard](#dashboard).
+
 ## Project Status
 
 **Implemented and measured:**
@@ -223,6 +228,34 @@ project's current scope and its limits.
   cost-floor check, or execution simulation exists yet — this is signal-research tooling, not a
   backtested strategy.
 
+## Dashboard
+
+A local web dashboard (`web/server.py`, FastAPI + a dependency-free HTML/CSS/JS frontend — no
+build step, no framework) renders every result in this README in one place: overview stat tiles,
+the guardrail funnel (15 tested → 15 statistically significant → 0 economically significant → 0
+promoted), the judge eval pass rate and per-case results, a per-node latency breakdown chart, the
+full signal-research results table, and the honesty notes. Dark mode and light mode are both
+designed and validated (not an automatic invert) using the palette and chart-construction method
+from Anthropic's `dataviz` skill — categorical, sequential, and status colors were run through the
+skill's palette validator (colorblind-safe adjacent-hue separation, contrast, lightness banding)
+before shipping, not eyeballed.
+
+**The one interactive, genuinely-live piece**: a "Run a live benchmark right now" panel that calls
+the actual compiled `build/bench_engine` binary as a subprocess on click and renders fresh,
+real numbers (not the cached results above) — naive vs. pooled allocator, this run's measured
+speedup and tail latency. Everything else on the page is the same committed evidence described
+throughout this README, served as JSON, never hand-typed into the frontend.
+
+```sh
+# Prereqs: make all (Reproducing step 1) and the pybind11 build (step 2) already done.
+research/.venv/bin/pip install -r web/requirements.txt
+research/.venv/bin/python web/server.py
+# open http://localhost:8000
+```
+
+Tested with `web/test_server.py` (in-process API test hitting every endpoint, including a real
+subprocess call to the live-benchmark route) — wired into `scripts/ci.sh` as its final stage.
+
 ## Reproducing These Numbers
 
 ```sh
@@ -253,7 +286,11 @@ research/.venv/bin/python research/test_hitl.py
 # 6. Judge eval harness (golden dataset, regression-testable)
 research/.venv/bin/python research/eval_judge.py
 
-# 7. Fast end-to-end check (everything above, at smoke scale, in one script)
+# 7. Dashboard (renders everything above, plus a live-benchmark button)
+research/.venv/bin/pip install -r web/requirements.txt
+research/.venv/bin/python web/server.py   # open http://localhost:8000
+
+# 8. Fast end-to-end check (everything above, at smoke scale, in one script)
 ./scripts/ci.sh
 ```
 
@@ -284,8 +321,10 @@ Not yet built. Listed here for scope/transparency, not implied as done.
   (`research/schemas.py`, pydantic, for both propose and judge steps).
 - ~~Phase 7 core — eval harness + tracing~~ — `research/eval_judge.py` (golden dataset, 20-40% pass
   rate across repeated runs found and documented) and `research/tracing.py` (span-based observability,
-  real per-node latency
-  breakdown showing the LLM, not the engine, is the bottleneck).
+  real per-node latency breakdown showing the LLM, not the engine, is the bottleneck).
+- ~~Dashboard~~ — `web/server.py` (FastAPI) + `web/static/` (dependency-free HTML/CSS/JS), rendering
+  every result above plus a live-benchmark button that calls the real compiled engine on click.
+  Palette validated with Anthropic's `dataviz` skill validator; tested with `web/test_server.py`.
 
 ## Repo Layout
 
@@ -297,6 +336,8 @@ python/              pybind11 bindings exposing the engine to Python, + binding 
 research/            Agentic loop (LangGraph), engine-backed backtester, LLM backend, schemas,
                      MCP server + client test, HITL interrupt/resume test, judge eval harness,
                      span tracer
+web/                 Dashboard: FastAPI backend (web/server.py), static HTML/CSS/JS frontend,
+                     API test (web/test_server.py)
 data/                Downloaded market data (gitignored — see scripts/fetch_data.sh)
 scripts/             Data fetch + CI + full reproduce script
 ```
