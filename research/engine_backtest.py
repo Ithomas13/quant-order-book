@@ -125,6 +125,37 @@ def hit_rate_stats(signal_sign, future_sign, indices) -> dict:
     return {"n": n, "hits": hits, "hit_rate": hr, "z": z, "p_value": p}
 
 
+TAKER_FEE_BPS = 10.0  # 0.10% per side — Binance's standard (non-VIP) spot taker fee tier
+
+
+def economic_stats(price: np.ndarray, future_price: np.ndarray, hit_rate, indices,
+                    taker_fee_bps: float = TAKER_FEE_BPS) -> dict:
+    """Rough economic-significance check: is the statistical edge big enough to
+    survive a realistic round-trip trading cost? This is deliberately simple
+    (no slippage/queue-position modeling, symmetric fee assumption, no
+    maker-rebate tiers) — it is a floor, not a full backtest P&L, but it is a
+    REAL number computed from data, not an assumption that costs don't exist.
+    """
+    if len(indices) == 0 or hit_rate is None:
+        return {"avg_abs_move_dollars": None, "avg_price_level": None,
+                "round_trip_cost_dollars": None, "ev_per_trade_dollars": None,
+                "economically_significant": False}
+
+    abs_moves = np.abs(future_price[indices] - price[indices])
+    avg_abs_move = float(np.mean(abs_moves))
+    avg_price_level = float(np.mean(price[indices]))
+    round_trip_cost = 2.0 * (taker_fee_bps / 10_000.0) * avg_price_level
+    ev_per_trade = (2.0 * hit_rate - 1.0) * avg_abs_move - round_trip_cost
+
+    return {
+        "avg_abs_move_dollars": avg_abs_move,
+        "avg_price_level": avg_price_level,
+        "round_trip_cost_dollars": round_trip_cost,
+        "ev_per_trade_dollars": ev_per_trade,
+        "economically_significant": ev_per_trade > 0,
+    }
+
+
 def backtest_engine_signal(imbalance: np.ndarray, price: np.ndarray, window: int,
                             horizon: int) -> dict:
     """Sweeps one EMA smoothing window over the cached, engine-computed raw
@@ -146,9 +177,13 @@ def backtest_engine_signal(imbalance: np.ndarray, price: np.ndarray, window: int
     split = int(len(idx) * 0.7)
     train_idx, test_idx = idx[:split], idx[split:]
 
+    test_stats = hit_rate_stats(signal_sign, future_sign, test_idx)
+    test_economics = economic_stats(price, future_price, test_stats["hit_rate"], test_idx)
+
     return {
         "window": window,
         "horizon": horizon,
         "train": hit_rate_stats(signal_sign, future_sign, train_idx),
-        "test": hit_rate_stats(signal_sign, future_sign, test_idx),
+        "test": test_stats,
+        "test_economics": test_economics,
     }

@@ -207,16 +207,24 @@ def judge_node(state: ResearchState) -> dict:
     return state
 
 
+MIN_RATIONALE_CHARS = 20  # a real guardrail is trivial to satisfy with an empty/garbage string;
+                           # this alone doesn't guarantee quality, but it does force *something*
+                           # to exist and be logged before promotion, and blocks the failure-call
+                           # sentinel ("[call_failed:...]") from silently promoting a candidate.
+
+
 def guardrail_node(state: ResearchState) -> dict:
     result = state["backtest_result"]
     test = result["test"]
+    economics = result["test_economics"]
     iteration = state["iteration"]
+    rationale = state["judge_rationale"]
 
-    # Bonferroni multiple-testing correction: as more windows get tried in this
-    # session, the significance bar tightens, directly defending against the
+    # Gate 1 — statistical significance, Bonferroni-corrected: as more windows
+    # get tried in this session, the bar tightens, defending against the
     # "factor zoo" / p-hacking failure mode of naive repeated backtesting.
     bonferroni_alpha = 0.05 / iteration
-    promoted = bool(
+    statistically_significant = bool(
         test["n"] >= MIN_TEST_SAMPLES
         and test["p_value"] is not None
         and test["p_value"] < bonferroni_alpha
@@ -224,16 +232,34 @@ def guardrail_node(state: ResearchState) -> dict:
         and test["hit_rate"] > 0.5
     )
 
+    # Gate 2 — economic significance: does the edge survive a modeled
+    # round-trip trading cost? A statistically real edge that a 0.1%/side
+    # taker fee erases is not tradeable, and should not be promoted as if it
+    # were. See research/engine_backtest.py:economic_stats.
+    economically_significant = bool(economics.get("economically_significant"))
+
+    # Gate 3 — a rationale must exist and not be a failed-call sentinel. This
+    # doesn't grade rationale QUALITY (that's Phase 7's eval harness); it only
+    # blocks silent promotion with no interpretation logged at all.
+    has_rationale = bool(rationale) and len(rationale) >= MIN_RATIONALE_CHARS \
+        and not rationale.startswith("[call_failed")
+
+    promoted = statistically_significant and economically_significant and has_rationale
+
     record = {
         "iteration": iteration,
         "window": result["window"],
         "horizon": result["horizon"],
         "train": result["train"],
         "test": test,
+        "test_economics": economics,
         "bonferroni_alpha": bonferroni_alpha,
+        "statistically_significant": statistically_significant,
+        "economically_significant": economically_significant,
+        "has_rationale": has_rationale,
         "promoted": promoted,
         "llm_judge_mode": state["llm_judge_mode"],
-        "judge_rationale": state["judge_rationale"],
+        "judge_rationale": rationale,
         "timestamp": time.time(),
     }
     state["history"].append(record)
@@ -242,10 +268,13 @@ def guardrail_node(state: ResearchState) -> dict:
         f.write(json.dumps(record) + "\n")
 
     status = "PROMOTED" if promoted else "rejected"
+    gates = (f"stat={statistically_significant} econ={economically_significant} "
+             f"rationale={has_rationale}")
+    ev = economics.get("ev_per_trade_dollars")
+    ev_str = f"{ev:.4f}" if ev is not None else "n/a"
     print(f"[{iteration}/{state['max_iterations']}] window={result['window']:>4} "
           f"test_n={test['n']:>6} hit_rate={test['hit_rate']} "
-          f"p={test['p_value']} alpha={bonferroni_alpha:.5f} -> {status} "
-          f"({state['llm_judge_mode']})")
+          f"ev_per_trade=${ev_str} -> {status} ({gates}) [{state['llm_judge_mode']}]")
     return state
 
 

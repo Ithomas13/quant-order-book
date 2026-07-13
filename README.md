@@ -23,13 +23,13 @@ value. Every number below can be regenerated with one command; see
 - **pybind11 bindings** exposing the real C++ engine to Python, verified with a separate
   Python-side correctness suite driven through the binding itself.
 - Agentic research loop (LangGraph) that proposes/backtests/judges book-imbalance signal variants
-  **against the real engine** (not a standalone computation), gated by a Bonferroni-corrected
-  out-of-sample significance test.
+  **against the real engine** (not a standalone computation), gated by a three-part guardrail:
+  Bonferroni-corrected statistical significance, a transaction-cost floor, and a required rationale.
 
 **Not yet implemented (see [Roadmap](#roadmap)):** MCP tool exposure; human-in-the-loop promotion
-UI; schema-validated structured outputs; eval harness; observability/tracing; transaction-cost
-floor and autocorrelation-robust significance testing (current guardrail is a straightforward
-Bonferroni-corrected z-test, not yet deflated-Sharpe-grade); live market-data feed handling.
+UI; schema-validated structured outputs; eval harness; observability/tracing; deflated-Sharpe /
+autocorrelation-robust significance testing beyond the current Bonferroni z-test; live market-data
+feed handling.
 
 ## Architecture
 
@@ -92,17 +92,21 @@ maintained book, which is what Phases 1-4 built. See
 [`research/engine_backtest.py`](research/engine_backtest.py).
 
 One full engine replay of 502,015 deduplicated real trades (once per run — the expensive,
-path-dependent part) processes at **~1M events/sec** (0.49s wall time), with 51.8% of replayed
+path-dependent part) processes at **~1M events/sec** (0.50s wall time), with 51.8% of replayed
 trades matching top-of-book. 15 EMA-smoothing-window variants of the imbalance signal are then
 swept cheaply over the cached engine-computed series (no re-running the engine per iteration) — all
-15 passed the Bonferroni-corrected out-of-sample significance test, with held-out hit rates
-consistently in the **50.7%-51.7%** range across every window. This is a modest but real,
-statistically significant edge, at a scale consistent with published book-imbalance research (much
-more credible than an early draft of this signal that showed 70%+ before a methodology bug — see
-[Honesty Notes](#honesty-notes-read-this) — was found and fixed).
+15 passed the **statistical** guardrail (Bonferroni-corrected out-of-sample significance, held-out
+hit rates consistently 50.7%-51.7%), but **0 of 15 passed the economic guardrail** added in Phase 5:
+after a modeled 0.10%/side taker fee (Binance's standard, non-VIP tier), expected value per trade
+was consistently around **-$127.8**, dominated by the round-trip fee on a ~$63K asset versus the
+signal's tiny edge. This is the guardrail working exactly as intended — catching a statistically
+real signal that is not economically tradeable — and is a stronger, more credible research result
+than a "promoted" signal would have been. See
+[`research/engine_backtest.py:economic_stats`](research/engine_backtest.py) for the exact
+(deliberately simple, disclosed-as-simple) cost model.
 
 Propose/judge steps ran live against a **local Ollama model** (`llama3.1:8b`, real HTTP calls, real
-latency — 29 live calls in the 15-window run, ~33s total). The propose step genuinely parses and can
+latency — 29 live calls in the 15-window run, ~28s total). The propose step genuinely parses and can
 act on the model's output (verified in a separate run where it chose a different window than the
 deterministic default order), though it doesn't reliably override the default every time — an
 honest observation about how much a small 8B local model actually steers this search, not a claim
@@ -114,11 +118,12 @@ This section exists because every number in a quant project is something an inte
 you to reproduce and defend. Nothing here is fabricated; this is what's genuinely true about this
 project's current scope and its limits.
 
-- **The 50.7%-51.7% hit rates are statistically significant but economically unproven.** With
-  132K+ held-out samples, even a tiny, real edge clears significance easily — that is not the same
-  as a tradeable edge. No transaction-cost modeling exists yet (Roadmap Phase 5); a ~1-2 percentage
-  point edge is very plausibly wiped out by realistic spread/fee costs. Don't describe this as "a
-  profitable strategy" — it's a statistically real, economically unvalidated signal.
+- **Statistically significant is not the same as tradeable, and the guardrail now checks both.**
+  With 132K+ held-out samples, even a tiny, real edge clears significance easily. The Phase 5
+  economic-significance guardrail (`research/engine_backtest.py:economic_stats`) rejected every
+  single candidate on cost grounds. The cost model is deliberately simple (symmetric taker fee, no
+  slippage/queue-position/maker-rebate modeling) — a floor, not a full backtest P&L. Don't describe
+  this project as having found "a profitable strategy" — it explicitly did not, and says so.
 - **LLM backend priority: Anthropic (if `ANTHROPIC_API_KEY` set) → local Ollama (if reachable) →
   deterministic stub** (`research/llm_backend.py`). No Anthropic key was available while building
   this, so committed runs used a local Ollama model (`llama3.1:8b`) live over HTTP — real calls,
@@ -179,9 +184,9 @@ research/.venv/bin/python research/signal_agent.py \
 
 Not yet built. Listed here for scope/transparency, not implied as done.
 
-- **Phase 5 — Rigorous statistical guardrails.** Deflated Sharpe / proper multiple-testing
-  correction beyond Bonferroni, autocorrelation-robust significance testing, transaction-cost floor,
-  required written economic rationale per candidate.
+- **Phase 5 remainder — more rigorous statistics.** Deflated Sharpe / proper multiple-testing
+  correction beyond Bonferroni, autocorrelation-robust significance testing (block bootstrap or
+  Newey-West) beyond the same-timestamp deduplication already applied.
 - **Phase 6 — Full agentic loop.** MCP tool exposure (engine + backtester as agent tools),
   human-in-the-loop promotion approval, schema-validated structured signal outputs.
 - **Phase 7 — Production-readiness layer.** LLM eval harness (golden dataset, regression evals,
@@ -189,8 +194,13 @@ Not yet built. Listed here for scope/transparency, not implied as done.
   cost/latency optimization.
 - **Optional stretch:** live WebSocket/TCP market-data feed handler; ML micro-price predictor.
 
-**Done:** ~~Phase 4 — Real Python/C++ binding~~ (`python/lob_bindings.cpp`,
-`research/engine_backtest.py`) — the agent now backtests against the real matching engine.
+**Done:**
+- ~~Phase 4 — Real Python/C++ binding~~ (`python/lob_bindings.cpp`, `research/engine_backtest.py`)
+  — the agent backtests against the real matching engine, not a standalone computation.
+- ~~Phase 5 core — transaction-cost floor + required rationale~~ (`guardrail_node` in
+  `research/signal_agent.py`) — every candidate must clear statistical significance, a modeled
+  round-trip cost, AND have a logged, non-trivial rationale before promotion. In the full 15-window
+  real-data run, this correctly rejected all 15 (statistically real, economically not viable).
 
 ## Repo Layout
 
