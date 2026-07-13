@@ -1,0 +1,51 @@
+mkdir -p build
+c++ -std=c++17 -O3 -Wall -Wextra -Iinclude tests/test_order_book.cpp -o build/test_order_book
+c++ -std=c++17 -O3 -Wall -Wextra -Iinclude bench/bench_engine.cpp -o build/bench_engine
+=== Correctness tests ===
+31/31 checks passed
+ALL TESTS PASSED
+
+=== Synthetic benchmark (naive vs pooled allocator) ===
+Generated 6499280 synthetic events (seed=42, cancelRatio=0.30)
+
+---- NAIVE (HeapNodeAllocator: new/delete per order) ----
+ops:              6499280 (submits + cancels)
+wall time:        0.5402 s
+throughput:       12032322 ops/sec
+latency mean:     69.6 ns
+latency p50:      42 ns
+latency p90:      125 ns
+latency p99:      250 ns
+latency p99.9:    792 ns
+latency max:      894417 ns
+final book state: 148898 resting orders, 1252 bid levels, 4204 ask levels
+allocator overflow allocs: 0
+
+---- OPTIMIZED (PoolNodeAllocator: preallocated arena free-list) ----
+ops:              6499280 (submits + cancels)
+wall time:        0.4834 s
+throughput:       13443690 ops/sec
+latency mean:     61.1 ns
+latency p50:      42 ns
+latency p90:      125 ns
+latency p99:      250 ns
+latency p99.9:    833 ns
+latency max:      765667 ns
+final book state: 148898 resting orders, 1252 bid levels, 4204 ask levels
+allocator overflow allocs: 0
+
+
+=== Real Binance data replay ===
+Loaded 865233 real trade events from data/BTCUSDT-aggTrades-2026-07-10.csv
+
+---- REAL DATA REPLAY (Binance aggTrades) ----
+real events replayed: 865233
+matched top-of-book:  464861 (53.7%)
+wall time:            0.0656 s
+throughput:           13190106 orders/sec
+latency mean:         52.5 ns
+latency p50:          41 ns
+latency p99:          500 ns
+latency max:          104083 ns
+final book state:     48161 resting orders
+
