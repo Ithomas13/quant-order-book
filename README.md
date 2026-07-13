@@ -35,10 +35,21 @@ value. Every number below can be regenerated with one command; see
 - **MCP server** (`research/mcp_server.py`) exposing the engine + backtester as tools over the real
   Model Context Protocol, for any MCP-compatible agent host — verified with a real stdio
   client/server round trip (`research/test_mcp_server.py`), not just decorated functions.
+- **LLM eval harness** (`research/eval_judge.py`) — a hand-labeled golden dataset run through the
+  exact same prompt/parsing code path the live agent uses, scored against human-decided expected
+  verdicts. Real, informative finding: repeated runs (Ollama sampling isn't fully deterministic even
+  at low temperature) score **1-2 out of 5 (20-40%, most commonly 20%)**, with the judge
+  systematically under-weighting negative economic results — concrete evidence for why the code
+  guardrail, not the judge, makes the real promotion decision.
+- **Observability/tracing** — a self-built span tracer (`research/tracing.py`, OpenTelemetry-shaped:
+  trace/span IDs, parent/child, wall-clock start/end) wraps every LangGraph node. Real finding from
+  the full 15-window run: the `judge` step dominates wall time (15.1s of ~26.5s total LLM latency),
+  `propose` is second (11.3s), and the C++-backed `backtest`/`guardrail` steps are sub-millisecond —
+  the LLM, not the engine, is the bottleneck, which is the correct shape for this kind of system.
 
-**Not yet implemented (see [Roadmap](#roadmap)):** LLM eval harness; observability/tracing;
-deflated-Sharpe / autocorrelation-robust significance testing beyond the current Bonferroni z-test;
-live market-data feed handling.
+**Not yet implemented (see [Roadmap](#roadmap)):** deflated-Sharpe / autocorrelation-robust
+significance testing beyond the current Bonferroni z-test; live market-data feed handling; a hosted
+tracing backend (Langfuse/LangSmith) in place of the self-built tracer.
 
 ## Architecture
 
@@ -122,11 +133,42 @@ than a "promoted" signal would have been. See
 (deliberately simple, disclosed-as-simple) cost model.
 
 Propose/judge steps ran live against a **local Ollama model** (`llama3.1:8b`, real HTTP calls, real
-latency — 29 live calls in the 15-window run, ~28s total). The propose step genuinely parses and can
+latency — 29 live calls in the 15-window run, ~26.5s total). The propose step genuinely parses and can
 act on the model's output (verified in a separate run where it chose a different window than the
 deterministic default order), though it doesn't reliably override the default every time — an
 honest observation about how much a small 8B local model actually steers this search, not a claim
 of full autonomy. Full run log: [`research/research_log.jsonl`](research/research_log.jsonl).
+
+### Judge eval and observability (Phase 7)
+
+`research/eval_judge.py` runs 5 hand-labeled golden backtest results through the exact same
+`call_judge()` code path the live agent uses (not a reimplementation) and scores the verdict against
+a human-decided expected label. Result across repeated runs: **1-2/5 (20-40%) passed**, not a fixed
+number — Ollama's sampling isn't fully deterministic even at low temperature, and that run-to-run
+variance is itself reported here rather than smoothed over. The judge correctly called an obviously
+strong result "promising," but consistently said "borderline" when the correct call — given a
+negative expected value after costs, or a train/test hit-rate divergence — was "unpromising." It
+never once flagged a small sample as a concern, missing the one case explicitly testing for that.
+This is real, useful signal: it's a first-hand, quantified reason the code guardrail (not the judge)
+makes the actual promotion decision, and a concrete
+regression baseline for testing a different model/prompt later.
+
+`research/tracing.py` wraps every LangGraph node in a span (trace/span IDs, parent/child, start/end,
+duration — the same shape Langfuse/Phoenix use, so a future swap to a hosted backend changes where
+spans are *sent*, not how they're *produced*). Real per-node breakdown from the full 15-window run
+(75 spans, [`research/trace_log.jsonl`](research/trace_log.jsonl)):
+
+| Node | Calls | Total | Mean | Max |
+|---|---|---|---|---|
+| `judge` | 15 | 15,132ms | 1,009ms | 1,199ms |
+| `propose` | 15 | 11,337ms | 756ms | 1,119ms |
+| `backtest` | 15 | 163ms | 10.8ms | 15.1ms |
+| `approval` | 15 | 7.5ms | 0.5ms | 0.8ms |
+| `guardrail` | 15 | 0.3ms | 0.02ms | 0.1ms |
+
+The LLM calls (`judge` + `propose`) account for essentially all wall-clock time; the C++-backed
+`backtest` step is 3 orders of magnitude faster. That's the correct shape for a system like this —
+if the engine were the bottleneck, the whole design would be wrong.
 
 ## Honesty Notes (Read This)
 
@@ -208,7 +250,10 @@ research/.venv/bin/python research/test_mcp_server.py data/BTCUSDT-aggTrades-202
 # 5. Human-in-the-loop interrupt/resume mechanics (forced scenario)
 research/.venv/bin/python research/test_hitl.py
 
-# 6. Fast end-to-end check (everything above, at smoke scale, in one script)
+# 6. Judge eval harness (golden dataset, regression-testable)
+research/.venv/bin/python research/eval_judge.py
+
+# 7. Fast end-to-end check (everything above, at smoke scale, in one script)
 ./scripts/ci.sh
 ```
 
@@ -219,9 +264,11 @@ Not yet built. Listed here for scope/transparency, not implied as done.
 - **Phase 5 remainder — more rigorous statistics.** Deflated Sharpe / proper multiple-testing
   correction beyond Bonferroni, autocorrelation-robust significance testing (block bootstrap or
   Newey-West) beyond the same-timestamp deduplication already applied.
-- **Phase 7 — Production-readiness layer.** LLM eval harness (golden dataset, regression evals,
-  judge calibration against the guardrails) and observability/tracing (Langfuse/LangSmith) with
-  cost/latency optimization.
+- **Phase 7 remainder — hosted observability backend.** Swap the self-built span tracer for a real
+  hosted platform (Langfuse/LangSmith) — the span shape is already compatible; this needs an account
+  this environment can't sign up for. Also: a real cost-optimization pass (the current setup uses a
+  free local model with no per-token dollar cost to optimize against; a hosted-API cost/latency
+  before-after comparison is the natural next demonstration once Phase 7's Anthropic path is live).
 - **Optional stretch:** live WebSocket/TCP market-data feed handler; ML micro-price predictor.
 
 **Done:**
@@ -235,6 +282,10 @@ Not yet built. Listed here for scope/transparency, not implied as done.
   human-in-the-loop promotion approval (`approval_node`, real LangGraph `interrupt`, tested with a
   forced scenario in `research/test_hitl.py`), schema-validated structured outputs
   (`research/schemas.py`, pydantic, for both propose and judge steps).
+- ~~Phase 7 core — eval harness + tracing~~ — `research/eval_judge.py` (golden dataset, 20-40% pass
+  rate across repeated runs found and documented) and `research/tracing.py` (span-based observability,
+  real per-node latency
+  breakdown showing the LLM, not the engine, is the bottleneck).
 
 ## Repo Layout
 
@@ -244,7 +295,8 @@ tests/               Correctness test suite
 bench/               Benchmark harness (synthetic A/B + real-data replay) and committed results
 python/              pybind11 bindings exposing the engine to Python, + binding correctness tests
 research/            Agentic loop (LangGraph), engine-backed backtester, LLM backend, schemas,
-                     MCP server + client test, HITL interrupt/resume test
+                     MCP server + client test, HITL interrupt/resume test, judge eval harness,
+                     span tracer
 data/                Downloaded market data (gitignored — see scripts/fetch_data.sh)
 scripts/             Data fetch + CI + full reproduce script
 ```

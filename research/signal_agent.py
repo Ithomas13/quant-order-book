@@ -55,6 +55,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from llm_backend import LLMBackend
 from engine_backtest import run_engine_replay, backtest_engine_signal
 from schemas import parse_signal_proposal, parse_judge_verdict
+from tracing import Tracer, summarize_trace
 
 MIN_TEST_SAMPLES = 200
 HORIZON = 50  # trades ahead used to define the forward-looking label
@@ -123,10 +124,25 @@ class RuntimeContext:
     """Non-serialized, closure-captured context shared across node calls
     within one process — deliberately kept OUT of ResearchState."""
 
-    def __init__(self, imbalance, price, backend: LLMBackend):
+    def __init__(self, imbalance, price, backend: LLMBackend, tracer=None):
         self.imbalance = imbalance
         self.price = price
         self.backend = backend
+        self.tracer = tracer
+
+
+def traced(name: str, runtime: RuntimeContext):
+    """Wraps a node function so every call becomes one committed trace span.
+    A no-op passthrough when runtime.tracer is None (e.g. in tests that don't
+    care about tracing) rather than forcing every caller to set one up."""
+    def decorator(fn):
+        def wrapped(state):
+            if runtime.tracer is None:
+                return fn(state)
+            with runtime.tracer.span(name, iteration=state.get("iteration")):
+                return fn(state)
+        return wrapped
+    return decorator
 
 
 def make_propose_node(runtime: RuntimeContext):
@@ -194,6 +210,37 @@ def make_backtest_node(runtime: RuntimeContext):
     return backtest_node
 
 
+def build_judge_prompt(result: dict) -> str:
+    test = result["test"]
+    econ = result["test_economics"]
+    return (
+        "You are interpreting a quant signal backtest result. Ground your "
+        "answer ONLY in these numbers, do not invent anything: "
+        f"window={result['window']} trades, horizon={result['horizon']} trades, "
+        f"train={result['train']}, held-out test={test}, "
+        f"economics after modeled trading cost={econ}. "
+        "Respond with ONLY a JSON object matching this exact schema, no other "
+        'text: {"assessment": "promising" | "borderline" | "unpromising", '
+        '"rationale": "<2-3 sentences, note explicitly if the sample size is '
+        "too small to trust, if train/test results diverge (overfitting), or "
+        'if the economic result reverses the statistical one>", '
+        '"sample_size_concern": true | false}'
+    )
+
+
+def call_judge(backend: LLMBackend, result: dict):
+    """Shared by the live agent (judge_node) and the eval harness
+    (eval_judge.py) so both exercise IDENTICAL prompt-construction and
+    parsing logic — an eval that scores a different code path than
+    production isn't testing production."""
+    if not backend.is_live:
+        return None, None
+    prompt = build_judge_prompt(result)
+    llm_result = backend.complete(prompt, max_tokens=300)
+    verdict = parse_judge_verdict(llm_result.text)
+    return verdict, llm_result
+
+
 def make_judge_node(runtime: RuntimeContext):
     def judge_node(state: ResearchState) -> dict:
         result = state["backtest_result"]
@@ -201,26 +248,12 @@ def make_judge_node(runtime: RuntimeContext):
         econ = result["test_economics"]
         backend = runtime.backend
 
-        if backend.is_live:
-            prompt = (
-                "You are interpreting a quant signal backtest result. Ground your "
-                "answer ONLY in these numbers, do not invent anything: "
-                f"window={result['window']} trades, horizon={result['horizon']} trades, "
-                f"train={result['train']}, held-out test={test}, "
-                f"economics after modeled trading cost={econ}. "
-                "Respond with ONLY a JSON object matching this exact schema, no other "
-                'text: {"assessment": "promising" | "borderline" | "unpromising", '
-                '"rationale": "<2-3 sentences, note explicitly if the sample size is '
-                "too small to trust, if train/test results diverge (overfitting), or "
-                'if the economic result reverses the statistical one>", '
-                '"sample_size_concern": true | false}'
-            )
-            llm_result = backend.complete(prompt, max_tokens=300)
+        verdict, llm_result = call_judge(backend, result)
+        if llm_result is not None:
             state["llm_calls"].append({"node": "judge", "iteration": state["iteration"],
                                         "mode": llm_result.mode, "latency_ms": llm_result.latency_ms,
                                         "prompt_chars": llm_result.prompt_chars,
                                         "response_chars": llm_result.response_chars})
-            verdict = parse_judge_verdict(llm_result.text)
             if verdict is not None:
                 state["judge_rationale"] = f"[{verdict.assessment}] {verdict.rationale}"
                 return state
@@ -364,11 +397,11 @@ def route(state: ResearchState) -> str:
 
 def build_graph(runtime: RuntimeContext):
     graph = StateGraph(ResearchState)
-    graph.add_node("propose", make_propose_node(runtime))
-    graph.add_node("backtest", make_backtest_node(runtime))
-    graph.add_node("judge", make_judge_node(runtime))
-    graph.add_node("guardrail", guardrail_node)
-    graph.add_node("approval", approval_node)
+    graph.add_node("propose", traced("propose", runtime)(make_propose_node(runtime)))
+    graph.add_node("backtest", traced("backtest", runtime)(make_backtest_node(runtime)))
+    graph.add_node("judge", traced("judge", runtime)(make_judge_node(runtime)))
+    graph.add_node("guardrail", traced("guardrail", runtime)(guardrail_node))
+    graph.add_node("approval", traced("approval", runtime)(approval_node))
     graph.set_entry_point("propose")
     graph.add_edge("propose", "backtest")
     graph.add_edge("backtest", "judge")
@@ -418,6 +451,9 @@ def main() -> None:
     parser.add_argument("--iterations", type=int, default=15)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--log", default="research/research_log.jsonl")
+    parser.add_argument("--trace", default="research/trace_log.jsonl",
+                         help="Path for the committed span trace (see research/tracing.py). "
+                              "Overwritten fresh each run.")
     parser.add_argument("--auto-approve", action="store_true",
                          help="Auto-approve any candidate that clears the automated gates, "
                               "for scripted/CI runs. Without this flag: prompts interactively "
@@ -451,8 +487,12 @@ def main() -> None:
 
     Path(args.log).parent.mkdir(parents=True, exist_ok=True)
     Path(args.log).write_text("")  # fresh log each run, for reproducibility
+    Path(args.trace).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.trace).write_text("")  # fresh trace each run, for reproducibility
 
-    runtime = RuntimeContext(imbalance=replay["imbalance"], price=replay["price"], backend=backend)
+    tracer = Tracer(args.trace)
+    runtime = RuntimeContext(imbalance=replay["imbalance"], price=replay["price"],
+                              backend=backend, tracer=tracer)
     app = build_graph(runtime)
     initial_state: ResearchState = {
         "iteration": 0,
@@ -500,6 +540,15 @@ def main() -> None:
         print(f"LLM calls: {len(calls)} ({len(live_calls)} live), "
               f"total latency {total_latency:.0f}ms")
     print(f"Full log: {args.log}")
+
+    tracer.close()
+    trace_summary = summarize_trace(args.trace)
+    print(f"\nTrace summary ({trace_summary['total_spans']} spans, "
+          f"{args.trace}):")
+    for name, stats in sorted(trace_summary["by_span_name"].items(),
+                               key=lambda kv: -kv[1]["total_ms"]):
+        print(f"  {name:<12} count={stats['count']:>3} total={stats['total_ms']:>8.1f}ms "
+              f"mean={stats['mean_ms']:>7.1f}ms max={stats['max_ms']:>7.1f}ms")
 
 
 if __name__ == "__main__":
