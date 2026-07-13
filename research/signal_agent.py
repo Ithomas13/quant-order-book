@@ -1,32 +1,35 @@
-"""Agentic signal-research loop (V1).
+"""Agentic signal-research loop.
 
-A LangGraph state machine that proposes order-flow-imbalance (OFI) signal
-variants (one parameter: lookback window), backtests each against real
-Binance trade data, has an LLM interpret the result, and gates promotion with
-a REAL statistical guardrail — never the LLM's opinion.
+A LangGraph state machine that proposes smoothing-window variants of a
+book-imbalance signal, backtests each against the REAL C++ matching engine
+(via pybind11 — see research/engine_backtest.py), has an LLM interpret the
+result, and gates promotion with a REAL statistical guardrail — never the
+LLM's opinion.
 
 Honesty notes (read before quoting this on a resume):
-  - The LLM proposes which window to try next and writes a plain-language
-    interpretation of each backtest. It never decides whether a candidate is
-    "good" — that is a Bonferroni-corrected significance test on held-out
-    data, computed in plain Python/pandas, independent of the LLM entirely.
-    This is the "trust the guardrails, not the agent" principle from the
-    project plan, actually implemented, not just described.
+  - The LLM proposes which smoothing window to try next and writes a
+    plain-language interpretation of each backtest. It never decides whether
+    a candidate is "good" — that is a Bonferroni-corrected significance test
+    on held-out data, computed in plain Python, independent of the LLM
+    entirely. This is the "trust the guardrails, not the agent" principle
+    from the project plan, actually implemented, not just described.
   - LLM backend priority (see research/llm_backend.py): Anthropic if
     ANTHROPIC_API_KEY is set, else a local Ollama server if one is reachable
     at OLLAMA_HOST (default http://localhost:11434), else a deterministic
     stub. Every log record's `llm_judge_mode` field says exactly which one
     produced it (`live_anthropic:<model>`, `live_ollama:<model>`, or
     `stub`/`stub_call_failed`) — never assume which backend a given run used.
-  - The backtest here is a standalone Python/pandas computation over the same
-    real Binance CSV the C++ engine replays (see bench/csv_replay.hpp) — it
-    does not yet call the compiled C++ engine directly. Wiring this through
-    pybind11 so the agent backtests against the actual matching engine is
-    Phase 4 in the project plan (references/quant-project-plan.md), not yet
-    done. Don't describe this V1 as "backtested against the C++ engine."
-  - This signal is a standard, well-known microstructure signal (order-flow
-    imbalance). The agent does not invent alpha; it automates testing one
-    parameter of an ordinary signal, which is the honest scope of this V1.
+  - The signal is top-of-book QUANTITY IMBALANCE (best_bid_qty vs
+    best_ask_qty), read from the real, live order book while the C++ engine
+    processes real trade flow — not something a plain script over the raw
+    CSV could compute, since it requires an actual maintained book. The
+    expensive engine replay runs ONCE per process (main(), before the
+    LangGraph loop starts); each agent iteration only sweeps a cheap EMA
+    smoothing window over the cached, engine-computed series
+    (backtest_node) — it does not re-run the engine per iteration.
+  - This is a standard, well-known microstructure signal. The agent does not
+    invent alpha; it automates testing one parameter of an ordinary signal
+    against a real engine, which is the honest scope of this project.
 
 Usage:
     research/.venv/bin/python research/signal_agent.py \
@@ -37,7 +40,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import random
 import sys
 import time
@@ -49,19 +51,18 @@ import pandas as pd
 from langgraph.graph import StateGraph, END
 
 from llm_backend import LLMBackend
+from engine_backtest import run_engine_replay, backtest_engine_signal
 
 MIN_TEST_SAMPLES = 200
 HORIZON = 50  # trades ahead used to define the forward-looking label
+# "Window" is now the EMA smoothing span applied to the engine-observed
+# book-imbalance series (see engine_backtest.py), not a raw-trade lookback.
 CANDIDATE_WINDOWS = [5, 10, 15, 20, 30, 40, 50, 75, 100, 150, 200, 300, 400, 500, 750]
 
 COLUMNS = [
     "agg_trade_id", "price", "qty", "first_trade_id", "last_trade_id",
     "transact_time", "is_buyer_maker", "is_best_match",
 ]
-
-
-def norm_cdf(x: float) -> float:
-    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 
 def load_trades(csv_path: str) -> pd.DataFrame:
@@ -95,54 +96,6 @@ def load_trades(csv_path: str) -> pd.DataFrame:
     return agg
 
 
-def hit_rate_stats(signal_sign, future_sign, indices) -> dict:
-    if len(indices) == 0:
-        return {"n": 0, "hit_rate": None, "z": None, "p_value": None}
-    hits = int((signal_sign[indices] == future_sign[indices]).sum())
-    n = int(len(indices))
-    hr = hits / n
-    z = (hr - 0.5) / math.sqrt(0.25 / n)
-    p = 2.0 * (1.0 - norm_cdf(abs(z)))
-    return {"n": n, "hits": hits, "hit_rate": hr, "z": z, "p_value": p}
-
-
-def backtest_ofi(df: pd.DataFrame, window: int, horizon: int = HORIZON) -> dict:
-    """Order-flow-imbalance signal: rolling sum of signed trade size over the
-    past `window` trades. Predicts the sign of the price move `horizon`
-    trades later. Chronological 70/30 train/test split — the guardrail only
-    ever looks at the test (held-out, out-of-sample) statistics.
-    """
-    direction = df["is_buyer_maker"].map(lambda maker: -1.0 if maker else 1.0).to_numpy()
-    signed_qty = direction * df["qty"].to_numpy()
-    ofi = pd.Series(signed_qty).rolling(window=window, min_periods=window).sum().to_numpy()
-
-    price = df["price"].to_numpy()
-    n = len(df)
-    future_price = pd.Series([float("nan")] * n)
-    if n > horizon:
-        future_price.iloc[: n - horizon] = price[horizon:]
-    future_price = future_price.to_numpy()
-
-    future_sign = pd.Series(future_price - price).apply(
-        lambda v: 0 if pd.isna(v) else (1 if v > 0 else (-1 if v < 0 else 0))
-    ).to_numpy()
-    signal_sign = pd.Series(ofi).apply(
-        lambda v: 0 if pd.isna(v) else (1 if v > 0 else (-1 if v < 0 else 0))
-    ).to_numpy()
-
-    valid = (~pd.isna(ofi)) & (~pd.isna(future_price)) & (signal_sign != 0) & (future_sign != 0)
-    idx = valid.nonzero()[0]
-    split = int(len(idx) * 0.7)
-    train_idx, test_idx = idx[:split], idx[split:]
-
-    return {
-        "window": window,
-        "horizon": horizon,
-        "train": hit_rate_stats(signal_sign, future_sign, train_idx),
-        "test": hit_rate_stats(signal_sign, future_sign, test_idx),
-    }
-
-
 class ResearchState(TypedDict):
     iteration: int
     max_iterations: int
@@ -152,7 +105,8 @@ class ResearchState(TypedDict):
     backtest_result: dict
     judge_rationale: str
     llm_judge_mode: str
-    df: object
+    imbalance: object   # np.ndarray, engine-computed once in main(), reused every iteration
+    price: object        # np.ndarray, same length/index as imbalance
     log_path: str
     backend: object
     llm_calls: list
@@ -202,7 +156,12 @@ def propose_node(state: ResearchState) -> dict:
 
 
 def backtest_node(state: ResearchState) -> dict:
-    result = backtest_ofi(state["df"], state["candidate_window"])
+    # Cheap: sweeps the proposed smoothing window over the already-computed,
+    # engine-derived (imbalance, price) arrays. The expensive part — actually
+    # replaying trades through the real C++ engine — happened once in main(),
+    # not here and not per-iteration.
+    result = backtest_engine_signal(state["imbalance"], state["price"],
+                                     state["candidate_window"], HORIZON)
     state["backtest_result"] = result
     return state
 
@@ -318,7 +277,16 @@ def main() -> None:
 
     random.seed(args.seed)
     df = load_trades(args.csv)
-    print(f"Loaded {len(df)} real trades from {args.csv}\n")
+    print(f"Loaded {len(df)} real trades from {args.csv}")
+
+    print("Replaying trades through the real C++ engine (once) to compute the "
+          "book-imbalance feature series...")
+    replay = run_engine_replay(df, seed=args.seed)
+    print(f"Engine replay: {replay['n']} events, {replay['matched']} matched top-of-book "
+          f"({100 * replay['matched'] / replay['n']:.1f}%), "
+          f"{replay['events_per_sec']:.0f} events/sec, "
+          f"{replay['elapsed_sec']:.2f}s wall time, "
+          f"{replay['final_order_count']} resting orders at end.\n")
 
     backend = LLMBackend()
     if backend.mode_label.startswith("live_anthropic"):
@@ -344,7 +312,8 @@ def main() -> None:
         "backtest_result": {},
         "judge_rationale": "",
         "llm_judge_mode": backend.mode_label,
-        "df": df,
+        "imbalance": replay["imbalance"],
+        "price": replay["price"],
         "log_path": args.log,
         "backend": backend,
         "llm_calls": [],

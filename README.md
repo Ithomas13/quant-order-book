@@ -20,25 +20,30 @@ value. Every number below can be regenerated with one command; see
 - C++ limit order book + matching engine, price-time priority, 31 passing correctness checks.
 - Allocator A/B benchmark (naive heap vs. preallocated arena pool) on 5M-order synthetic flow.
 - Real-data replay: 865,233 real Binance BTCUSDT trades processed through the engine.
-- V1 agentic research loop (LangGraph): proposes/backtests/judges order-flow-imbalance signal
-  variants against real trade data, gated by a Bonferroni-corrected out-of-sample significance test.
+- **pybind11 bindings** exposing the real C++ engine to Python, verified with a separate
+  Python-side correctness suite driven through the binding itself.
+- Agentic research loop (LangGraph) that proposes/backtests/judges book-imbalance signal variants
+  **against the real engine** (not a standalone computation), gated by a Bonferroni-corrected
+  out-of-sample significance test.
 
-**Not yet implemented (see [Roadmap](#roadmap)):** the agent does not yet call the compiled C++
-engine directly (it backtests via a standalone Python/pandas computation over the same real data —
-see [Honesty Notes](#honesty-notes-read-this)); MCP tool exposure; human-in-the-loop promotion UI;
-eval harness; observability/tracing; live market-data feed handling.
+**Not yet implemented (see [Roadmap](#roadmap)):** MCP tool exposure; human-in-the-loop promotion
+UI; schema-validated structured outputs; eval harness; observability/tracing; transaction-cost
+floor and autocorrelation-robust significance testing (current guardrail is a straightforward
+Bonferroni-corrected z-test, not yet deflated-Sharpe-grade); live market-data feed handling.
 
 ## Architecture
 
 ```
-        LAYER 3 — Agentic research loop (LangGraph)                [V1 implemented]
+        LAYER 3 — Agentic research loop (LangGraph)                [implemented]
           propose window -> backtest -> LLM interprets -> log
                     |
           STATISTICAL GUARDRAIL (code, not the LLM):
           Bonferroni-corrected out-of-sample significance test      [implemented]
                     |
-        LAYER 2 — Python research layer (pandas)                    [V1: standalone, not yet
-          OFI signal construction, train/test split, hit-rate stats  bound to the C++ engine]
+        LAYER 2 — Python research layer (pandas + pybind11)         [implemented]
+          Replays real trades through the REAL C++ engine once,
+          reads live book-imbalance from it, sweeps smoothing
+          windows cheaply over the cached engine-computed series
                     |
         LAYER 1 — C++ core (the hot path)                           [implemented]
           Order book: price levels + intrusive linked list
@@ -78,30 +83,42 @@ latency, 53.7% matched top-of-book. See [`bench/csv_replay.hpp`](bench/csv_repla
 exact, honestly-scoped replay methodology (real trade prints driving realistic order flow, not a
 full L2/L3 book reconstruction).
 
-### V1 agentic research loop
+### Agentic research loop (engine-backed)
 
-8-15 order-flow-imbalance lookback windows tested per run against 502,015 deduplicated real trade
-events (see [Honesty Notes](#honesty-notes-read-this) for why deduplicated), all passing a
-Bonferroni-corrected out-of-sample significance test — held-out hit rates ranged 50.4%-62.5%
-across windows, with shorter windows showing a stronger (and more Bonferroni-robust) edge.
+The signal is **top-of-book quantity imbalance** — `(best_bid_qty - best_ask_qty) / (best_bid_qty +
+best_ask_qty)`, read from the real, live order book while the C++ engine processes real trade flow.
+This is not something a plain script over the raw CSV could compute; it requires an actual
+maintained book, which is what Phases 1-4 built. See
+[`research/engine_backtest.py`](research/engine_backtest.py).
+
+One full engine replay of 502,015 deduplicated real trades (once per run — the expensive,
+path-dependent part) processes at **~1M events/sec** (0.49s wall time), with 51.8% of replayed
+trades matching top-of-book. 15 EMA-smoothing-window variants of the imbalance signal are then
+swept cheaply over the cached engine-computed series (no re-running the engine per iteration) — all
+15 passed the Bonferroni-corrected out-of-sample significance test, with held-out hit rates
+consistently in the **50.7%-51.7%** range across every window. This is a modest but real,
+statistically significant edge, at a scale consistent with published book-imbalance research (much
+more credible than an early draft of this signal that showed 70%+ before a methodology bug — see
+[Honesty Notes](#honesty-notes-read-this) — was found and fixed).
+
 Propose/judge steps ran live against a **local Ollama model** (`llama3.1:8b`, real HTTP calls, real
-latency — 29 live calls in one 15-window run). The propose step genuinely parses and can act on the
-model's output (verified in a separate 8-window run where it chose window=50 second, deviating from
-the deterministic default order), though across the full 15-window run it mostly reproduced the
-deterministic ordering — an honest observation about how much a small 8B local model actually
-steers this search, not a claim that it reliably overrides the default every time. Full run log:
-[`research/research_log.jsonl`](research/research_log.jsonl).
+latency — 29 live calls in the 15-window run, ~33s total). The propose step genuinely parses and can
+act on the model's output (verified in a separate run where it chose a different window than the
+deterministic default order), though it doesn't reliably override the default every time — an
+honest observation about how much a small 8B local model actually steers this search, not a claim
+of full autonomy. Full run log: [`research/research_log.jsonl`](research/research_log.jsonl).
 
 ## Honesty Notes (Read This)
 
 This section exists because every number in a quant project is something an interviewer will ask
-you to reproduce and defend. Nothing here is fabricated; this is what's genuinely true about V1's
-scope and its limits.
+you to reproduce and defend. Nothing here is fabricated; this is what's genuinely true about this
+project's current scope and its limits.
 
-- **The agent does not call the compiled C++ engine yet.** The V1 backtester is a standalone
-  Python/pandas computation over the same real Binance data the C++ replay benchmark uses. Wiring
-  the two together via `pybind11` is planned (Roadmap Phase 4), not done. Don't describe V1 as
-  "the agent backtests against the C++ engine" — it doesn't yet.
+- **The 50.7%-51.7% hit rates are statistically significant but economically unproven.** With
+  132K+ held-out samples, even a tiny, real edge clears significance easily — that is not the same
+  as a tradeable edge. No transaction-cost modeling exists yet (Roadmap Phase 5); a ~1-2 percentage
+  point edge is very plausibly wiped out by realistic spread/fee costs. Don't describe this as "a
+  profitable strategy" — it's a statistically real, economically unvalidated signal.
 - **LLM backend priority: Anthropic (if `ANTHROPIC_API_KEY` set) → local Ollama (if reachable) →
   deterministic stub** (`research/llm_backend.py`). No Anthropic key was available while building
   this, so committed runs used a local Ollama model (`llama3.1:8b`) live over HTTP — real calls,
@@ -115,9 +132,11 @@ scope and its limits.
 - **A real methodology bug was found and fixed while building this**, and it's left documented
   rather than scrubbed from history: 42% of raw trade rows share the exact same microsecond
   timestamp as the previous row (one aggressive order sweeping several price levels, printed as
-  multiple rows). Treating those as independent observations inflated the initial out-of-sample
-  hit rate to 70%+ — implausible for this signal. Deduplicating same-timestamp bursts before
-  computing the signal brought results to a defensible 50-62% range. See the docstring in
+  multiple rows). Treating those as independent observations inflated an early draft's out-of-sample
+  hit rate to 70%+ — implausible for this signal, and a version of this bug survived the initial
+  raw-trade-based OFI signal design entirely. Deduplicating same-timestamp bursts before computing
+  the signal, and later switching to the engine-derived book-imbalance signal, brought results down
+  to the defensible ~51% range reported above. See the docstring in
   `research/signal_agent.py` for the full explanation. This is the kind of thing a quant
   interviewer will probe for, so it's disclosed up front instead of hidden.
 - **The statistical guardrail (Bonferroni-corrected z-test) does not yet correct for residual
@@ -139,16 +158,20 @@ make all
 ./scripts/fetch_data.sh              # downloads the real Binance data used above
 ./scripts/run_benchmarks.sh          # rebuilds, runs tests, runs both benchmarks
 
-# 2. Run the AI v1 research loop
+# 2. Build the pybind11 extension (the research layer needs this)
 python3 -m venv research/.venv
-research/.venv/bin/pip install -r research/requirements.txt
+research/.venv/bin/pip install -r research/requirements.txt -r python/requirements.txt
+./python/build_ext.sh
+research/.venv/bin/python python/test_bindings.py   # verifies the binding itself is correct
+
+# 3. Run the agentic research loop (real engine replay + LLM propose/judge)
 # Uses Anthropic if ANTHROPIC_API_KEY is set, else a local Ollama server if
 # reachable (e.g. `ollama pull llama3.1:8b && ollama serve`), else a stub —
 # see research/llm_backend.py. No manual switch needed.
 research/.venv/bin/python research/signal_agent.py \
     --csv data/BTCUSDT-aggTrades-2026-07-10.csv --iterations 15
 
-# 3. Fast end-to-end check (build + tests + smoke-scale bench + smoke-scale agent run)
+# 4. Fast end-to-end check (build + tests + smoke-scale bench + bindings + agent run)
 ./scripts/ci.sh
 ```
 
@@ -156,8 +179,6 @@ research/.venv/bin/python research/signal_agent.py \
 
 Not yet built. Listed here for scope/transparency, not implied as done.
 
-- **Phase 4 — Real Python/C++ binding.** Replace the standalone Python backtester with `pybind11`
-  bindings directly against the compiled matching engine.
 - **Phase 5 — Rigorous statistical guardrails.** Deflated Sharpe / proper multiple-testing
   correction beyond Bonferroni, autocorrelation-robust significance testing, transaction-cost floor,
   required written economic rationale per candidate.
@@ -168,13 +189,17 @@ Not yet built. Listed here for scope/transparency, not implied as done.
   cost/latency optimization.
 - **Optional stretch:** live WebSocket/TCP market-data feed handler; ML micro-price predictor.
 
+**Done:** ~~Phase 4 — Real Python/C++ binding~~ (`python/lob_bindings.cpp`,
+`research/engine_backtest.py`) — the agent now backtests against the real matching engine.
+
 ## Repo Layout
 
 ```
 include/lob/        C++ order book / matching engine (header-only)
 tests/               Correctness test suite
 bench/               Benchmark harness (synthetic A/B + real-data replay) and committed results
-research/            V1 agentic signal-research loop (LangGraph + pandas)
+python/              pybind11 bindings exposing the engine to Python, + binding correctness tests
+research/            Agentic signal-research loop (LangGraph), engine-backed backtester, LLM backend
 data/                Downloaded market data (gitignored — see scripts/fetch_data.sh)
 scripts/             Data fetch + full reproduce script
 ```
