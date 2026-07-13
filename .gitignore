@@ -1,0 +1,8 @@
+build/
+*.o
+*.csv
+data/*.csv
+data/*.zip
+__pycache__/
+*.pyc
+.DS_Store
