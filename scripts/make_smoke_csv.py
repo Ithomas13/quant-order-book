@@ -9,11 +9,13 @@ downloaded data — never from this synthetic smoke file.
 
 import random
 import sys
+from pathlib import Path
 
 
 def main() -> None:
     out_path = sys.argv[1] if len(sys.argv) > 1 else "data/ci_smoke_trades.csv"
     n = int(sys.argv[2]) if len(sys.argv) > 2 else 5000
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
 
     random.seed(7)
     price = 63000.0
