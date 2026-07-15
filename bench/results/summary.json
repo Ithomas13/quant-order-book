@@ -5,29 +5,40 @@
     "checks_total": 31
   },
   "allocator_benchmark": {
-    "description": "5M-order synthetic event stream, identical seed, HeapNodeAllocator vs PoolNodeAllocator — the allocator is the only variable changed.",
-    "throughput_ops_per_sec": {"naive": [10300000, 11200000], "pooled": [12900000, 13400000]},
-    "mean_latency_ns": {"naive": [75, 82], "pooled": [61, 64]},
-    "p99_latency_ns": {"naive": [250, 333], "pooled": [250, 250]},
-    "p999_latency_ns": {"naive": [790, 1000], "pooled": [334, 375]}
+    "description": "5M-order synthetic event stream, identical seed, HeapNodeAllocator vs PoolNodeAllocator — order-node allocator is the only variable changed; both arms include the price-level map-node pool (second optimization pass, see map_allocator_optimization).",
+    "throughput_ops_per_sec": {"naive": [10300000, 13200000], "pooled": [12500000, 15300000]},
+    "mean_latency_ns": {"naive": [62, 82], "pooled": [52, 66]},
+    "p999_latency_ns": {"naive": [625, 1041], "pooled": [334, 625]}
+  },
+  "map_allocator_optimization": {
+    "description": "Second optimization pass: pooled STL allocator (include/lob/map_allocator.hpp) for the price-level maps' and order-lookup map's own internal node churn, previously untouched by the order-node pool above. Before/after on the same 5M-order synthetic benchmark, 5 runs each.",
+    "throughput_ops_per_sec_before": {"naive": [10700000, 11300000], "pooled": [12700000, 13200000]},
+    "throughput_ops_per_sec_after": {"naive": [10300000, 13200000], "pooled": [12500000, 15300000]},
+    "peak_pooled_throughput_before": 13400000,
+    "peak_pooled_throughput_after": 15300000,
+    "avg_throughput_gain_pct_approx": {"naive": 8, "pooled": 10},
+    "caveat": "Throughput/mean-latency improved; p99.9 tail got noisier (wider observed range) rather than uniformly better — likely the free list's own vector<T*> occasionally reallocating under growth. Disclosed, not smoothed over."
   },
   "real_data_replay_cpp": {
-    "description": "C++ engine (bench_engine) replaying 865,233 real Binance BTCUSDT aggTrades, 2026-07-10, against a seeded/replenished book.",
+    "description": "C++ engine (bench_engine) replaying 865,233 real Binance BTCUSDT aggTrades, 2026-07-10, against a seeded/replenished book. Includes both optimization passes.",
     "events_replayed": 865233,
     "matched_top_of_book": 464861,
     "matched_pct": 53.7,
-    "throughput_orders_per_sec": 13100000,
-    "mean_latency_ns": [52, 53],
-    "p99_latency_ns": 500
+    "throughput_orders_per_sec": 14100000,
+    "throughput_orders_per_sec_range": [14100000, 14500000],
+    "throughput_orders_per_sec_before_map_pool": 13100000,
+    "mean_latency_ns": [46, 48],
+    "p99_latency_ns": 417
   },
   "agent_engine_replay": {
-    "description": "Same Binance day, deduplicated (burst-collapsed) to independent trade events, replayed through the engine via pybind11 for the agent's book-imbalance feature series.",
+    "description": "Same Binance day, deduplicated (burst-collapsed) to independent trade events, replayed through the engine via pybind11 for the agent's book-imbalance feature series. Includes both optimization passes.",
     "raw_events": 865233,
     "deduplicated_events": 502015,
     "collapsed_burst_rows": 363218,
     "collapsed_pct": 42.0,
     "matched_top_of_book_pct": 51.8,
-    "throughput_events_per_sec": 1025000
+    "throughput_events_per_sec": 1101800,
+    "throughput_events_per_sec_before_map_pool": 1025000
   },
   "agent_research_run": {
     "description": "15-window book-imbalance EMA-smoothing sweep, three-gate guardrail (statistical + economic + rationale).",

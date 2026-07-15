@@ -10,27 +10,27 @@ Generated 6499280 synthetic events (seed=42, cancelRatio=0.30)
 
 ---- NAIVE (HeapNodeAllocator: new/delete per order) ----
 ops:              6499280 (submits + cancels)
-wall time:        0.5402 s
-throughput:       12032322 ops/sec
-latency mean:     69.6 ns
+wall time:        0.5209 s
+throughput:       12476831 ops/sec
+latency mean:     65.3 ns
 latency p50:      42 ns
 latency p90:      125 ns
 latency p99:      250 ns
-latency p99.9:    792 ns
-latency max:      894417 ns
+latency p99.9:    1000 ns
+latency max:      879625 ns
 final book state: 148898 resting orders, 1252 bid levels, 4204 ask levels
 allocator overflow allocs: 0
 
 ---- OPTIMIZED (PoolNodeAllocator: preallocated arena free-list) ----
 ops:              6499280 (submits + cancels)
-wall time:        0.4834 s
-throughput:       13443690 ops/sec
-latency mean:     61.1 ns
+wall time:        0.4376 s
+throughput:       14852405 ops/sec
+latency mean:     52.8 ns
 latency p50:      42 ns
 latency p90:      125 ns
-latency p99:      250 ns
-latency p99.9:    833 ns
-latency max:      765667 ns
+latency p99:      208 ns
+latency p99.9:    292 ns
+latency max:      1007917 ns
 final book state: 148898 resting orders, 1252 bid levels, 4204 ask levels
 allocator overflow allocs: 0
 
@@ -41,11 +41,11 @@ Loaded 865233 real trade events from data/BTCUSDT-aggTrades-2026-07-10.csv
 ---- REAL DATA REPLAY (Binance aggTrades) ----
 real events replayed: 865233
 matched top-of-book:  464861 (53.7%)
-wall time:            0.0656 s
-throughput:           13190106 orders/sec
-latency mean:         52.5 ns
+wall time:            0.0608 s
+throughput:           14228281 orders/sec
+latency mean:         47.7 ns
 latency p50:          41 ns
-latency p99:          500 ns
-latency max:          104083 ns
+latency p99:          417 ns
+latency max:          133667 ns
 final book state:     48161 resting orders
 

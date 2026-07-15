@@ -35,9 +35,14 @@ function renderOverview(summary) {
       sub: "hand-worked test cases",
     },
     {
-      label: "Allocator tail-latency gain",
-      value: "2.3–2.7×",
-      sub: `p99.9: ${summary.allocator_benchmark.p999_latency_ns.naive.join("–")}ns → ` +
+      // A gain RATIO got murky once the second (map-pool) optimization pass
+      // shrank the gap between naive and pooled by speeding up both arms —
+      // see bench/results/summary.md's honest caveat. Showing peak absolute
+      // throughput instead avoids implying a clean ratio that no longer
+      // holds, without hiding the underlying (still real) improvement.
+      label: "Peak engine throughput",
+      value: `${fmtCompact(summary.allocator_benchmark.throughput_ops_per_sec.pooled[1])} ops/sec`,
+      sub: `pooled allocator, 5M-order synthetic benchmark — p99.9 tail: ` +
            `${summary.allocator_benchmark.p999_latency_ns.pooled.join("–")}ns`,
     },
     {

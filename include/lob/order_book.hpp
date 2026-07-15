@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "map_allocator.hpp"
 #include "price_level.hpp"
 #include "types.hpp"
 
@@ -27,7 +28,13 @@ struct OrderLocation {
 template <typename Allocator>
 class OrderBook {
 public:
-    explicit OrderBook(Allocator alloc) : alloc_(std::move(alloc)) {}
+    explicit OrderBook(Allocator alloc) : alloc_(std::move(alloc)) {
+        // See map_allocator.hpp:reserve — avoids a mid-run vector-growth
+        // latency spike in the price-level/location pools. Cheap and
+        // idempotent; harmless to call from every OrderBook instance.
+        PoolSTLAllocator<LevelPair>::reserve(8192);
+        PoolSTLAllocator<LocationPair>::reserve(1'048'576);
+    }
 
     // Matches the incoming order against the opposite side (price-time priority),
     // then rests any unfilled remainder in the book. Returns the fills generated.
@@ -143,9 +150,17 @@ private:
         if (lvlIt->second.empty()) book.erase(lvlIt);
     }
 
-    std::map<Price, PriceLevel, std::greater<Price>> bids_; // best bid = begin()
-    std::map<Price, PriceLevel, std::less<Price>> asks_;    // best ask = begin()
-    std::unordered_map<OrderId, OrderLocation> locations_;
+    using LevelPair = std::pair<const Price, PriceLevel>;
+    using LocationPair = std::pair<const OrderId, OrderLocation>;
+
+    // bids_ and asks_ intentionally share PoolSTLAllocator<LevelPair> — same
+    // element type means the same internal tree-node layout, so a node freed
+    // from one side is immediately reusable by the other rather than each
+    // side hoarding its own excess capacity.
+    std::map<Price, PriceLevel, std::greater<Price>, PoolSTLAllocator<LevelPair>> bids_;
+    std::map<Price, PriceLevel, std::less<Price>, PoolSTLAllocator<LevelPair>> asks_;
+    std::unordered_map<OrderId, OrderLocation, std::hash<OrderId>, std::equal_to<OrderId>,
+                        PoolSTLAllocator<LocationPair>> locations_;
     Allocator alloc_;
 };
 

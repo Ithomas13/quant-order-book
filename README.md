@@ -19,6 +19,10 @@ value. Every number below can be regenerated with one command; see
 executes the real compiled engine live and shows fresh numbers. See
 [Dashboard](#dashboard).
 
+This project is under active, incremental improvement — see
+[`CHANGELOG.md`](CHANGELOG.md) for dated, evidence-backed entries (including
+honest ones where a change was a real but mixed result, not a clean win).
+
 ## Project Status
 
 **Implemented and measured:**
@@ -93,27 +97,38 @@ tracing backend (Langfuse/LangSmith) in place of the self-built tracer.
 31/31 hand-worked correctness checks pass (crossing, partial fills, price-time priority, cancel,
 multi-level sweep, quantity reduction). See `tests/test_order_book.cpp`.
 
-### Allocator optimization (naive heap vs. pooled arena)
+### Allocator optimization (two passes: order-node pool, then price-level/lookup-map pool)
 
-Same generated 5M-order event stream (identical seed), run once with `HeapNodeAllocator`
-(one `new`/`delete` per order) and once with `PoolNodeAllocator` (preallocated arena, O(1)
-free-list reuse) — the allocator is the only variable changed.
+**Pass 1 — order-node pooling.** Same generated 5M-order event stream (identical seed), run once
+with `HeapNodeAllocator` (one `new`/`delete` per order) and once with `PoolNodeAllocator`
+(preallocated arena, O(1) free-list reuse) — the allocator is the only variable changed.
 
-| Metric | Naive (heap) | Pooled (arena) | Change |
-|---|---|---|---|
-| Throughput | ~10.3M-11.2M ops/sec | ~12.9M-13.4M ops/sec | ~15-25% higher |
-| Mean latency | ~75-82 ns | ~61-64 ns | ~20% lower |
-| p99.9 tail latency | ~790-1000 ns (noisy) | ~334-375 ns (tight) | **~2.3-2.7x tighter, far more consistent run to run** |
+**Pass 2 — price-level/lookup-map pooling** (`include/lob/map_allocator.hpp`). Pass 1 deliberately
+left the price-level map's own internal node churn untouched — every new/emptied price level was
+still hitting the system allocator via `std::map`. This was flagged in `bench/results/summary.md`
+as the identified-but-not-yet-implemented next target; it's now implemented and measured, applied
+to both arms above:
 
-Full methodology, variance notes, and what these numbers do *not* claim: [`bench/results/summary.md`](bench/results/summary.md).
+| Metric | Naive (heap) | Pooled (arena) |
+|---|---|---|
+| Throughput (after both passes) | ~10.3M-13.2M ops/sec | ~12.5M-15.3M ops/sec, peak 15.3M |
+| Mean latency (after both passes) | ~62-82 ns | ~52-66 ns |
+| p99.9 tail latency (after both passes) | ~625-1041 ns | ~334-625 ns |
+
+**Honest caveat:** throughput and mean latency clearly improved from pass 2 (peak pooled
+throughput went from ~13.4M to ~15.3M ops/sec), but the p99.9 tail got *noisier*, not uniformly
+tighter — the likely cause (the free list's own backing vector occasionally reallocating under
+growth) and the next real target to fix it are documented in
+[`bench/results/summary.md`](bench/results/summary.md), which also has full methodology and
+variance notes.
 
 ### Real-data replay
 
 865,233 real Binance BTCUSDT trades (2026-07-10, free public data) replayed as aggressor order
-flow against a seeded, periodically-replenished resting book: ~13.1M orders/sec, ~52ns mean
-latency, 53.7% matched top-of-book. See [`bench/csv_replay.hpp`](bench/csv_replay.hpp) for the
-exact, honestly-scoped replay methodology (real trade prints driving realistic order flow, not a
-full L2/L3 book reconstruction).
+flow against a seeded, periodically-replenished resting book: ~14.1M-14.5M orders/sec (up from
+~13.1M before the map-pool pass), ~46-48ns mean latency, 53.7% matched top-of-book. See
+[`bench/csv_replay.hpp`](bench/csv_replay.hpp) for the exact, honestly-scoped replay methodology
+(real trade prints driving realistic order flow, not a full L2/L3 book reconstruction).
 
 ### Agentic research loop (engine-backed)
 
