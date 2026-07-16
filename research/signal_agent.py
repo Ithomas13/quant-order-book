@@ -46,7 +46,9 @@ import time
 from pathlib import Path
 from typing import TypedDict
 
+import numpy as np
 import pandas as pd
+from scipy import stats as scipy_stats
 
 from langgraph.graph import StateGraph, END
 from langgraph.types import interrupt, Command
@@ -55,6 +57,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from llm_backend import LLMBackend
 from engine_backtest import run_engine_replay, backtest_engine_signal
 from schemas import parse_signal_proposal, parse_judge_verdict
+from stats_guardrails import deflated_sharpe_ratio, newey_west_hit_rate_test
 from tracing import Tracer, summarize_trace
 
 MIN_TEST_SAMPLES = 200
@@ -205,6 +208,26 @@ def make_backtest_node(runtime: RuntimeContext):
         # once in main(), not here and not per-iteration.
         result = backtest_engine_signal(runtime.imbalance, runtime.price,
                                          state["candidate_window"], HORIZON)
+
+        # test_hits/test_pnl are raw per-trade numpy arrays -- fine to use
+        # HERE, but must not be stored in ResearchState (checkpointed via
+        # msgpack on every node transition; large arrays don't belong there,
+        # per the ResearchState docstring). Compute the scalar
+        # autocorrelation-robust and Sharpe-moment summaries now, while the
+        # arrays are still in scope, then discard the arrays before the
+        # result is assigned to state.
+        test_hits = result.pop("test_hits")
+        pnl = result.pop("test_pnl")
+
+        result["newey_west"] = newey_west_hit_rate_test(test_hits, lags=HORIZON - 1)
+        if len(pnl) >= 30 and float(np.std(pnl)) > 0:
+            result["sharpe"] = float(np.mean(pnl) / np.std(pnl))
+            result["sharpe_skew"] = float(scipy_stats.skew(pnl))
+            result["sharpe_kurtosis"] = float(scipy_stats.kurtosis(pnl, fisher=False))
+        else:
+            result["sharpe"], result["sharpe_skew"], result["sharpe_kurtosis"] = 0.0, 0.0, 3.0
+        result["sharpe_n_returns"] = int(len(pnl))
+
         state["backtest_result"] = result
         return state
     return backtest_node
@@ -295,17 +318,47 @@ def guardrail_node(state: ResearchState) -> dict:
     iteration = state["iteration"]
     rationale = state["judge_rationale"]
 
-    # Gate 1 — statistical significance, Bonferroni-corrected: as more windows
-    # get tried in this session, the bar tightens, defending against the
-    # "factor zoo" / p-hacking failure mode of naive repeated backtesting.
+    # Gate 1 — statistical significance, Bonferroni-corrected AND
+    # autocorrelation-robust (Newey-West). The naive z-test assumes IID
+    # Bernoulli outcomes with variance 0.25/n, but the labels here overlap by
+    # HORIZON-1=49 trades (each label asks "did price move over the next 50
+    # trades"), so consecutive test samples are serially correlated by
+    # construction — the naive test's effective n is smaller than it looks,
+    # which understates the true standard error and makes the test too easy
+    # to pass. Gate on the Newey-West-corrected p-value instead of the naive
+    # one; both are still logged for transparency (see stats_guardrails.py).
     bonferroni_alpha = 0.05 / iteration
+    nw = result["newey_west"]  # precomputed in backtest_node, while the raw arrays were in scope
     statistically_significant = bool(
         test["n"] >= MIN_TEST_SAMPLES
-        and test["p_value"] is not None
-        and test["p_value"] < bonferroni_alpha
+        and nw["p_nw"] is not None
+        and nw["p_nw"] < bonferroni_alpha
         and test["hit_rate"] is not None
         and test["hit_rate"] > 0.5
     )
+
+    # Gate 1b — deflated Sharpe ratio (Bailey & Lopez de Prado, 2014):
+    # corrects the observed per-trade Sharpe for (a) the selection bias of
+    # having tried `iteration` candidate windows this session (the more you
+    # try, the likelier one clears a bar by chance) and (b) non-normal
+    # (skewed/fat-tailed) trade PnL, which a naive Sharpe assumes away.
+    # Requires the Sharpe variance ACROSS trials tried so far; with fewer
+    # than 2 prior trials there isn't enough history for that variance, so a
+    # conservative fallback (std=0.05) is used rather than skipping the gate.
+    observed_sharpe = result["sharpe"]
+    skew = result["sharpe_skew"]
+    kurt = result["sharpe_kurtosis"]
+    n_returns = result["sharpe_n_returns"]
+    prior_sharpes = [h["sharpe"] for h in state["history"] if h.get("sharpe") is not None]
+    all_sharpes = prior_sharpes + [observed_sharpe]
+    sharpe_var = float(np.var(all_sharpes)) if len(all_sharpes) >= 2 else 0.05 ** 2
+    dsr_result = deflated_sharpe_ratio(
+        observed_sharpe=observed_sharpe, n_trials=iteration, n_returns=n_returns,
+        skew=skew, kurtosis=kurt, sharpe_variance_across_trials=sharpe_var,
+    )
+    # DSR > 0.95: 95% probability the true Sharpe is positive after both
+    # corrections above -- the standard convention in the DSR literature.
+    deflated_sharpe_significant = bool(dsr_result["dsr"] is not None and dsr_result["dsr"] > 0.95)
 
     # Gate 2 — economic significance: does the edge survive a modeled
     # round-trip trading cost? A statistically real edge that a 0.1%/side
@@ -321,7 +374,8 @@ def guardrail_node(state: ResearchState) -> dict:
 
     # Auto-eligible = every code-computed gate passed. This is NOT the final
     # promotion decision — that requires human sign-off in approval_node.
-    auto_eligible = statistically_significant and economically_significant and has_rationale
+    auto_eligible = (statistically_significant and deflated_sharpe_significant
+                      and economically_significant and has_rationale)
 
     state["gate_result"] = {
         "iteration": iteration,
@@ -331,6 +385,12 @@ def guardrail_node(state: ResearchState) -> dict:
         "train": result["train"],
         "test": test,
         "test_economics": economics,
+        "newey_west": nw,
+        "sharpe": observed_sharpe,
+        "sharpe_skew": skew,
+        "sharpe_kurtosis": kurt,
+        "deflated_sharpe": dsr_result,
+        "deflated_sharpe_significant": deflated_sharpe_significant,
         "bonferroni_alpha": bonferroni_alpha,
         "statistically_significant": statistically_significant,
         "economically_significant": economically_significant,

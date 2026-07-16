@@ -16,6 +16,8 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).parent))
 
 from langgraph.types import Command
@@ -43,6 +45,14 @@ def run_case(auto_approve_decision: bool) -> dict:
     original = sa.backtest_engine_signal
 
     def fake_backtest(imbalance, price, window, horizon):
+        # IID synthetic hit/PnL series (deterministic seed) so the new
+        # autocorrelation-robust and deflated-Sharpe gates (added alongside
+        # the SPSC ring buffer / live feed work) also clear cleanly here --
+        # this test forces EVERY automated gate to pass, not just the
+        # pre-existing ones, so the interrupt is still guaranteed to fire.
+        rng = np.random.default_rng(42)
+        test_hits = (rng.random(5000) < 0.6).astype(float)
+        test_pnl = rng.normal(loc=95.0, scale=40.0, size=5000)
         return {
             "window": window,
             "horizon": horizon,
@@ -55,6 +65,8 @@ def run_case(auto_approve_decision: bool) -> dict:
                 "ev_per_trade_dollars": 95.0,  # comfortably positive -> clears the cost floor
                 "economically_significant": True,
             },
+            "test_hits": test_hits,
+            "test_pnl": test_pnl,
         }
 
     sa.backtest_engine_signal = fake_backtest

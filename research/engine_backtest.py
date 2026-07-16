@@ -180,10 +180,22 @@ def backtest_engine_signal(imbalance: np.ndarray, price: np.ndarray, window: int
     test_stats = hit_rate_stats(signal_sign, future_sign, test_idx)
     test_economics = economic_stats(price, future_price, test_stats["hit_rate"], test_idx)
 
+    # Raw per-trade series for the autocorrelation-robust / deflated-Sharpe
+    # guardrail (research/stats_guardrails.py) — the aggregated test_stats
+    # above lose the ordering and per-trade PnL needed to test for serial
+    # correlation or compute a real Sharpe ratio, so these arrays are handed
+    # back alongside the summary stats rather than only the summary.
+    test_hits = (signal_sign[test_idx] == future_sign[test_idx]).astype(float) if len(test_idx) else np.array([])
+    round_trip_cost = test_economics.get("round_trip_cost_dollars") or 0.0
+    test_pnl = (signal_sign[test_idx].astype(float) * (future_price[test_idx] - price[test_idx])
+                - round_trip_cost) if len(test_idx) else np.array([])
+
     return {
         "window": window,
         "horizon": horizon,
         "train": hit_rate_stats(signal_sign, future_sign, train_idx),
         "test": test_stats,
         "test_economics": test_economics,
+        "test_hits": test_hits,
+        "test_pnl": test_pnl,
     }
