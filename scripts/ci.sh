@@ -10,28 +10,28 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 pass() { echo "  [PASS] $1"; }
 fail() { echo "  [FAIL] $1"; exit 1; }
 
-echo "== 1/13 C++ build =="
+echo "== 1/14 C++ build =="
 make clean >/dev/null
 make all
 pass "C++ build"
 
 echo
-echo "== 2/13 C++ correctness tests =="
+echo "== 2/14 C++ correctness tests =="
 ./build/test_order_book || fail "correctness tests"
 pass "correctness tests"
 
 echo
-echo "== 3/13 SPSC lock-free ring buffer correctness (incl. concurrent stress test) =="
+echo "== 3/14 SPSC lock-free ring buffer correctness (incl. concurrent stress test) =="
 ./build/test_spsc_ring_buffer || fail "SPSC ring buffer tests"
 pass "SPSC ring buffer tests"
 
 echo
-echo "== 4/13 FIX 4.4 protocol correctness (round-trip, checksum corruption, split/batched reads) =="
+echo "== 4/14 FIX 4.4 protocol correctness (round-trip, checksum corruption, split/batched reads) =="
 ./build/test_fix_protocol || fail "FIX protocol tests"
 pass "FIX protocol tests"
 
 echo
-echo "== 5/13 Benchmark smoke test (small N, just checking it runs and produces sane output) =="
+echo "== 5/14 Benchmark smoke test (small N, just checking it runs and produces sane output) =="
 SYNTH_OUT=$(./build/bench_engine synth 5000 1 0.3)
 echo "$SYNTH_OUT" | grep -q "allocator overflow allocs: 0" || fail "synthetic benchmark sanity"
 CONC_OUT=$(./build/bench_engine concurrent 5000 1 0.3)
@@ -39,7 +39,7 @@ echo "$CONC_OUT" | grep -q "throughput" || fail "concurrent benchmark sanity"
 pass "synthetic + concurrent benchmark smoke test"
 
 echo
-echo "== 6/13 Live FIX 4.4 feed handler (real socket I/O, real FIX tag=value wire format, sequence-gap detection) =="
+echo "== 6/14 Live FIX 4.4 feed handler (real socket I/O, real FIX tag=value wire format, sequence-gap detection) =="
 TESTCSV="data/ci_smoke_trades.csv"
 if [ ! -f "$TESTCSV" ] && [ -d "research/.venv" ]; then
     research/.venv/bin/python scripts/make_smoke_csv.py "$TESTCSV"
@@ -58,7 +58,7 @@ else
 fi
 
 echo
-echo "== 7/13 Python bindings smoke test =="
+echo "== 7/14 Python bindings smoke test =="
 if [ -f "python/build_ext.sh" ] && [ -d "research/.venv" ]; then
     bash python/build_ext.sh >/dev/null
     research/.venv/bin/python python/test_bindings.py || fail "pybind11 bindings smoke test"
@@ -68,7 +68,7 @@ else
 fi
 
 echo
-echo "== 8/13 Human-in-the-loop interrupt/resume test (forced scenario, real LangGraph mechanics) =="
+echo "== 8/14 Human-in-the-loop interrupt/resume test (forced scenario, real LangGraph mechanics) =="
 if [ -f "research/test_hitl.py" ] && [ -d "research/.venv" ]; then
     research/.venv/bin/python research/test_hitl.py || fail "HITL interrupt/resume test"
     pass "HITL interrupt/resume test"
@@ -77,7 +77,7 @@ else
 fi
 
 echo
-echo "== 9/13 MCP server test (real stdio client/server round trip) =="
+echo "== 9/14 MCP server test (real stdio client/server round trip) =="
 if [ -f "research/test_mcp_server.py" ] && [ -d "research/.venv" ]; then
     TESTCSV="data/ci_smoke_trades.csv"
     if [ ! -f "$TESTCSV" ]; then
@@ -90,7 +90,7 @@ else
 fi
 
 echo
-echo "== 10/13 Statistical guardrail correctness (Newey-West + deflated Sharpe vs. known synthetic cases) =="
+echo "== 10/14 Statistical guardrail correctness (Newey-West + deflated Sharpe vs. known synthetic cases) =="
 if [ -f "research/test_stats_guardrails.py" ] && [ -d "research/.venv" ]; then
     (cd research && ../research/.venv/bin/python test_stats_guardrails.py) || fail "stats guardrail tests"
     pass "stats guardrail tests"
@@ -99,7 +99,22 @@ else
 fi
 
 echo
-echo "== 11/13 Agent loop smoke test (tiny run, real code path, not full-scale) =="
+echo "== 11/14 ML micro-price predictor: leakage tests + smoke run (small CSV) =="
+if [ -f "research/test_ml_predictor.py" ] && [ -d "research/.venv" ]; then
+    (cd research && ../research/.venv/bin/python test_ml_predictor.py) || fail "ML predictor leakage tests"
+    TESTCSV="data/ci_smoke_trades.csv"
+    if [ ! -f "$TESTCSV" ]; then
+        research/.venv/bin/python scripts/make_smoke_csv.py "$TESTCSV"
+    fi
+    research/.venv/bin/python research/ml_predictor.py --csv "$TESTCSV" --out /tmp/ml_predictor_ci.json \
+        || fail "ML predictor smoke run"
+    pass "ML predictor leakage tests + smoke run"
+else
+    echo "  [SKIP] ML predictor not present yet"
+fi
+
+echo
+echo "== 12/14 Agent loop smoke test (tiny run, real code path, not full-scale) =="
 if [ -d "research/.venv" ] && [ -f "research/signal_agent.py" ]; then
     TESTCSV="data/ci_smoke_trades.csv"
     if [ ! -f "$TESTCSV" ]; then
@@ -114,7 +129,7 @@ else
 fi
 
 echo
-echo "== 12/13 Judge eval harness (golden dataset, informational — does not gate on LLM reasoning quality) =="
+echo "== 13/14 Judge eval harness (golden dataset, informational — does not gate on LLM reasoning quality) =="
 if [ -f "research/eval_judge.py" ] && [ -d "research/.venv" ]; then
     research/.venv/bin/python research/eval_judge.py || fail "judge eval harness failed to run"
     pass "judge eval harness ran (see pass rate above — informational, not a hard gate)"
@@ -123,7 +138,7 @@ else
 fi
 
 echo
-echo "== 13/13 Dashboard API test (in-process, includes a real live-benchmark subprocess call) =="
+echo "== 14/14 Dashboard API test (in-process, includes a real live-benchmark subprocess call) =="
 if [ -f "web/test_server.py" ] && [ -d "research/.venv" ]; then
     research/.venv/bin/pip show fastapi >/dev/null 2>&1 || research/.venv/bin/pip install --quiet -r web/requirements.txt
     research/.venv/bin/python web/test_server.py || fail "dashboard API test"

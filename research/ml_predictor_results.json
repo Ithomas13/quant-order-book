@@ -1,0 +1,46 @@
+{
+  "csv": "data/BTCUSDT-aggTrades-2026-07-10.csv",
+  "n_events_replayed": 502015,
+  "n_usable_rows": 435854,
+  "split": {
+    "train": 261512,
+    "val": 87171,
+    "test": 87171
+  },
+  "val_accuracy": {
+    "logistic_regression": 0.5845636736988219,
+    "gradient_boosting": 0.5996604375308302
+  },
+  "chosen_model": "gradient_boosting",
+  "test_accuracy": 0.5976528891489142,
+  "test_auc": 0.6395771931485644,
+  "test_hit_rate": 0.5976528891489142,
+  "newey_west": {
+    "n": 87171,
+    "hit_rate": 0.5976528891489142,
+    "se_naive": 0.0016934952789659633,
+    "se_nw": 0.0061269691744705425,
+    "z_naive": 57.66351424879107,
+    "z_nw": 15.938204741719275,
+    "p_naive": 0.0,
+    "p_nw": 0.0,
+    "lags": 49,
+    "variance_inflation": 13.089510630054658
+  },
+  "deflated_sharpe": {
+    "expected_max_sharpe_under_noise": 0.025987767214029695,
+    "dsr": 0.0,
+    "psr_style_z": -275.90531426002195
+  },
+  "economics": {
+    "avg_abs_move_dollars": 7.322120315242359,
+    "avg_price_level": 63942.30212054467,
+    "round_trip_cost_dollars": 127.88460424108935,
+    "ev_per_trade_dollars": -126.4545518341306,
+    "economically_significant": false
+  },
+  "statistically_significant": true,
+  "deflated_sharpe_significant": false,
+  "economically_significant": false,
+  "promoted": false
+}
