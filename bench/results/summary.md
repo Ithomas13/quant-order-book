@@ -99,24 +99,66 @@ than real matching, so it races ahead of the consumer and that number mostly ref
 backlog, not the primitive's own cost. Correctness: `tests/test_spsc_ring_buffer.cpp` includes a
 real two-thread stress test pushing/popping 20M sequential values, checked for gaps/reordering.
 
-## Live TCP feed handler with sequence-gap detection
+## Live FIX 4.4 feed handler with sequence-gap detection
 
-`bench/feed_server.cpp` streams real Binance trades over a raw TCP socket as a sequence-numbered
-framed protocol (`include/lob/tcp_feed.hpp`), deliberately dropping ~2% of messages to simulate real
-transport loss. `bench/feed_client.cpp` detects every gap by sequence-number jump and feeds valid
-messages into the real matching engine.
+`bench/feed_server.cpp` streams real Binance trades over a raw TCP socket using real FIX 4.4
+Market Data Incremental Refresh tag=value encoding (`include/lob/fix_protocol.hpp` — real
+BeginString/BodyLength/MsgSeqNum/mod-256-checksum fields), deliberately dropping ~2% of messages
+to simulate real transport loss. `bench/feed_client.cpp` (via `FixReader`) parses the streaming,
+variable-length FIX wire format, rejects checksum-corrupted messages, detects every gap by
+`MsgSeqNum` jump, and feeds valid messages into the real matching engine.
 
 | Metric | Value |
 |---|---|
 | Real events sent (full day) | 865,233 |
 | Messages received | 848,083 |
 | Gaps detected | 16,818 (17,150 total messages lost to gaps) |
-| Throughput | ~720K-765K msgs/sec over real TCP |
+| Throughput | ~427K-461K msgs/sec over real TCP (was ~720K-765K with the earlier fixed-size binary struct) |
 | Reconciliation | `received + lost == sent`, every run, checked via exit code |
 
-Honestly scoped: real trade prints over a custom framed protocol, not a real exchange's FIX/WebSocket
-wire format — see the Real-data replay section above for the same "trade prints, not L2" limitation
-this shares.
+**Honest cost of realism:** the throughput drop from the earlier binary-struct framing is real and
+disclosed, not hidden — FIX's verbose text tag=value encoding is genuinely more expensive to parse
+than a fixed-size struct memcpy. This is exactly why production HFT market-data feeds use compact
+binary encodings (ITCH, SBE) rather than FIX at high message volume, while FIX itself remains the
+real standard for lower-volume order entry — a real, defensible engineering trade-off, not a
+regression to explain away.
+
+Correctness (`tests/test_fix_protocol.cpp`, 17 checks, against a real AF_UNIX socketpair):
+round-trip fidelity, checksum-corruption rejection, a message deliberately fragmented across many
+small writes, and three messages batched into a single read — the two failure modes streaming FIX
+parsing has to handle that a fixed-size struct never did.
+
+Honestly scoped otherwise: real trade prints, not a full L2 snapshot+diff protocol (same limitation
+as the in-process replay above), and no FIX session layer (no Logon/Heartbeat/ResendRequest).
+
+## ML micro-price predictor, routed through the same guardrails
+
+`research/ml_predictor.py` engineers 6 features (raw imbalance, 3 EMA-smoothed imbalance windows,
+momentum, realized volatility) from the same engine-computed series the EMA sweep uses. Strict
+time-ordered 60/20/20 train/val/test split (no shuffling), feature scaler fit on train only, two
+model families compared on validation only, test split touched exactly once for the final numbers.
+
+| Metric | Value |
+|---|---|
+| Validation accuracy | logistic regression 58.5%, gradient boosting 60.0% |
+| Chosen model | gradient boosting (selected on validation, before touching test) |
+| Test accuracy (touched once) | **59.77%** (AUC 0.64) |
+| Newey-West-robust significance | **passes** (13.09x variance inflation corrected for) |
+| Deflated Sharpe | ≈ 0 (does not pass) |
+| Economic significance | does not pass (ev/trade ≈ -$126.45) |
+| Promoted | No |
+
+This is the first candidate anywhere in this project — EMA sweep or ML — to survive the
+autocorrelation-robust significance test: a genuine, non-spurious directional edge (not an
+artifact of unmodeled label overlap like every EMA candidate). It's still correctly rejected on
+economic grounds: the edge per trade is smaller than the modeled round-trip cost. A specific,
+different finding from "found nothing," using the exact same guardrail discipline.
+
+Leakage-prevention correctness (`research/test_ml_predictor.py`, 11 checks): the time split has
+zero overlap and strict ordering, a scaler fit on train-only measurably differs from a
+full-dataset fit across an injected regime shift (proving the split boundary is where scaling
+actually happens, not just claimed), and momentum features provably have no look-ahead (verified
+by scrambling future prices and confirming past feature values are unchanged).
 
 ## Statistical guardrail rigor: autocorrelation-robust significance + deflated Sharpe
 
@@ -159,3 +201,9 @@ original research log was itself an artifact of unmodeled label overlap.
   growth is the suspected source of the residual tail-latency noise; replacing it with a fixed-size
   ring/stack that never reallocates (instead of `reserve()`-and-hope) is the next real profiling
   target, not yet claimed as done.
+- The ML micro-price predictor does not claim a tradeable strategy (it's correctly rejected on
+  economic grounds), does not claim to beat a simple baseline by an enormous margin (59.77% vs.
+  ~50-51% for the EMA sweep, not 90%+), and is evaluated on one asset/one day — it is not claimed
+  to generalize to other assets, regimes, or time periods without re-running the same evaluation.
+- The FIX feed handler does not claim to be a live exchange session or a full protocol
+  implementation (no session layer) — see its own section above for the exact scope.

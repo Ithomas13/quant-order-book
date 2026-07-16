@@ -5,6 +5,45 @@ before/after evidence, kept even when a result is a mixed/honest finding rather 
 See `bench/results/summary.md` and the README's Honesty Notes for full methodology on any entry
 below.
 
+## 2026-07-16 — Real FIX protocol and an ML predictor, held to the same guardrails
+
+Two more items closed from the ongoing improvement list, plus a real GitHub Actions CI workflow
+and repo housekeeping (MIT LICENSE, a real passing CI badge, a README "At a Glance" section).
+
+- **Real FIX 4.4 wire protocol** (`include/lob/fix_protocol.hpp`), replacing the earlier
+  fixed-size binary struct framing on the live feed handler. Real tags (BeginString, BodyLength,
+  MsgSeqNum, MDEntryPx, MDEntrySize, Side, mod-256 CheckSum), real SOH delimiters, real
+  BodyLength/checksum computation — not placeholder values. `FixReader` handles the genuine
+  streaming-parse problem a fixed-size struct never had to: a message split across multiple reads,
+  or multiple messages batched into one read. `tests/test_fix_protocol.cpp` (17 checks) proves
+  this against a real AF_UNIX socketpair: round-trip fidelity, checksum-corruption rejection,
+  fragmented-write reassembly, batched-message ordering.
+  Honest cost, disclosed not hidden: throughput dropped from ~720-765K to ~427-461K msgs/sec on
+  the same real 865K-trade dataset — FIX's verbose text encoding is genuinely more expensive to
+  parse than a fixed binary struct, which is exactly why production HFT feeds use compact binary
+  encodings (ITCH, SBE) instead of FIX at high volume.
+- **ML micro-price predictor** (`research/ml_predictor.py`), engineering 6 features from the
+  already-computed engine replay series, strict time-ordered 60/20/20 split (no shuffling),
+  scaler fit on train only, two model families compared on validation only, test touched exactly
+  once. Its predictions are routed through the identical guardrail functions the EMA sweep
+  uses (`research/stats_guardrails.py`) — no separate, more lenient bar for an ML signal.
+  Real, more interesting finding than the EMA sweep produced: gradient boosting reaches 59.77%
+  test accuracy (AUC 0.64) and becomes the first candidate anywhere in this project to survive
+  the Newey-West-robust significance test (13.09x variance inflation corrected for) — a genuine,
+  non-spurious edge. Still correctly rejected on economic grounds (ev/trade ≈ -$126.45, deflated
+  Sharpe ≈ 0): real signal, still not tradeable. `research/test_ml_predictor.py` (11 checks)
+  verifies the leakage-prevention logic itself, including a regime-shift test proving the feature
+  scaler is actually fit on the train split and not the full dataset.
+- **GitHub Actions CI** (`.github/workflows/ci.yml`): runs the actual `scripts/ci.sh` on a fresh
+  runner (no pre-existing venv/build state) on every push/PR — a real status badge, not a claimed
+  one. Fixed a real bug this surfaced: the judge eval harness exited nonzero when no live LLM
+  backend was reachable (the guaranteed case on an Actions runner), which would have made the
+  badge permanently red for an infrastructure reason unrelated to code correctness; it now exits
+  0/SKIPPED for that case and reserves nonzero for actual problems.
+- MIT `LICENSE`, and a README "At a Glance" section + badges so the first screen shows quantified
+  substance before a reader scrolls into the detailed sections.
+- CI: 12 stages → 14 (added FIX protocol correctness and ML predictor leakage tests + smoke run).
+
 ## 2026-07-15 — Concurrency, live networking, and statistical rigor (stretch-goal pass)
 
 Closed all three items the README's Roadmap had listed as "not yet built": lock-free concurrency,
