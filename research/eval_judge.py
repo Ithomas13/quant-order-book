@@ -135,10 +135,17 @@ def main() -> int:
     backend = LLMBackend()
     print(f"Judge eval running via: {backend.mode_label}\n")
     if not backend.is_live:
-        print("No live LLM backend available (no ANTHROPIC_API_KEY, no reachable Ollama) — "
-              "the judge eval requires a live backend to mean anything (grading the stub "
-              "against golden labels is meaningless, the stub has no judgment to evaluate).")
-        return 1
+        # Not a failure -- an environment without a live LLM backend (e.g. a
+        # CI runner with no Ollama server and no ANTHROPIC_API_KEY) can't
+        # meaningfully run this eval (grading the stub against golden labels
+        # is meaningless, the stub has no judgment to evaluate), so this
+        # exits 0/SKIPPED rather than a nonzero failure code. Distinguishing
+        # "infrastructure not available" from "the eval ran and something is
+        # actually wrong" matters for CI: only the latter should ever be red.
+        print("[SKIPPED] No live LLM backend available (no ANTHROPIC_API_KEY, no reachable "
+              "Ollama) — the judge eval requires a live backend to mean anything. Run this "
+              "locally with Ollama reachable (or ANTHROPIC_API_KEY set) to see real results.")
+        return 0
 
     results = []
     for case in GOLDEN_CASES:

@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Python venv + dependencies
+        run: |
+          python3 -m venv research/.venv
+          research/.venv/bin/pip install --upgrade pip
+          research/.venv/bin/pip install -r research/requirements.txt -r python/requirements.txt -r web/requirements.txt
+
+      - name: Build pybind11 extension
+        run: ./python/build_ext.sh
+
+      - name: Run full CI suite
+        # No ANTHROPIC_API_KEY / Ollama server on this runner, so the agentic
+        # loop and judge steps automatically fall back to the deterministic
+        # stub backend (see research/llm_backend.py) -- every log record's
+        # llm_judge_mode field says so. This still exercises every real code
+        # path (engine, guardrails, MCP, HITL, dashboard); it just doesn't
+        # make live LLM calls in CI.
+        run: ./scripts/ci.sh
