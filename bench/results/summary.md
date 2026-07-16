@@ -79,6 +79,69 @@ allocator plus the map-node pool (both optimization passes).
 | Mean latency | ~46-48 ns (was ~52-53 ns before) |
 | p99 latency | ~417 ns |
 
+## Concurrency: lock-free SPSC ring buffer
+
+`include/lob/spsc_ring_buffer.hpp` decouples ingest from matching with a bounded, cache-line-padded
+single-producer/single-consumer lock-free queue. `bench_engine concurrent` wires it into a real
+producer thread → ring buffer → consumer/matching thread pipeline (5M synthetic orders, 5 runs):
+
+| Metric | Value |
+|---|---|
+| Throughput (2 real OS threads) | ~12.5M-13.2M ops/sec |
+| Engine latency, dequeue→processed (fair vs. single-threaded) | ~42-46 ns |
+| Single-threaded baseline mean latency (for comparison) | ~52-66 ns |
+
+Two latencies are measured and deliberately NOT conflated: engine latency (dequeue to processed) is
+the apples-to-apples comparison and lands in/below the single-threaded range, proving the lock-free
+handoff costs nothing extra on the hot path. End-to-end enqueue-to-processed latency is not reported
+as a headline number — the synthetic producer here replays pre-generated ops, far cheaper per-item
+than real matching, so it races ahead of the consumer and that number mostly reflects queueing
+backlog, not the primitive's own cost. Correctness: `tests/test_spsc_ring_buffer.cpp` includes a
+real two-thread stress test pushing/popping 20M sequential values, checked for gaps/reordering.
+
+## Live TCP feed handler with sequence-gap detection
+
+`bench/feed_server.cpp` streams real Binance trades over a raw TCP socket as a sequence-numbered
+framed protocol (`include/lob/tcp_feed.hpp`), deliberately dropping ~2% of messages to simulate real
+transport loss. `bench/feed_client.cpp` detects every gap by sequence-number jump and feeds valid
+messages into the real matching engine.
+
+| Metric | Value |
+|---|---|
+| Real events sent (full day) | 865,233 |
+| Messages received | 848,083 |
+| Gaps detected | 16,818 (17,150 total messages lost to gaps) |
+| Throughput | ~720K-765K msgs/sec over real TCP |
+| Reconciliation | `received + lost == sent`, every run, checked via exit code |
+
+Honestly scoped: real trade prints over a custom framed protocol, not a real exchange's FIX/WebSocket
+wire format — see the Real-data replay section above for the same "trade prints, not L2" limitation
+this shares.
+
+## Statistical guardrail rigor: autocorrelation-robust significance + deflated Sharpe
+
+The original 15-window guardrail (see the Agentic research loop docs) tested significance with a
+naive IID z-test — but labels overlap by HORIZON-1=49 trades (each asks "did price move over the
+next 50 trades"), so consecutive test samples are serially correlated by construction, which a naive
+test's variance assumption (0.25/n) doesn't account for.
+
+| Metric | Value |
+|---|---|
+| Candidates passing the naive z-test | 15/15 (p_naive ≈ 0.000000) |
+| Candidates passing the Newey-West-robust z-test | 0/15 |
+| Naive standard-error variance inflation factor | 27.9x-32.4x |
+| Candidates passing deflated Sharpe (Bailey & López de Prado, 2014) | 0/15 (dsr ≈ 0) |
+| Final promoted count | 0/15 (unchanged) |
+
+`research/stats_guardrails.py` implements both corrections; correctness verified against known
+synthetic cases in `research/test_stats_guardrails.py` (IID data shows ~1.0x inflation, genuinely
+autocorrelated data shows clear inflation and a less-significant robust p-value, DSR correctly
+raises its bar as more trials are tried). The finding is real and worth stating precisely: this did
+NOT change the final outcome (still 0 promoted) — it corrected the rejection *reasoning*. Before this
+fix, every candidate looked statistically real and was only rejected on economic grounds (one gate
+doing all the work). After, three independent gates agree, and the "statistically real" claim in the
+original research log was itself an artifact of unmodeled label overlap.
+
 ## What these numbers do and don't claim
 
 - They claim: two real, reproducible, measured optimizations (order-node allocation strategy,

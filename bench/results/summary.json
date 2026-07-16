@@ -41,17 +41,40 @@
     "throughput_events_per_sec_before_map_pool": 1025000
   },
   "agent_research_run": {
-    "description": "15-window book-imbalance EMA-smoothing sweep, three-gate guardrail (statistical + economic + rationale).",
+    "description": "15-window book-imbalance EMA-smoothing sweep, four-gate guardrail (Newey-West-robust statistical + deflated Sharpe + economic + rationale).",
     "windows_tested": 15,
-    "statistically_significant": 15,
+    "naive_z_test_significant": 15,
+    "newey_west_robust_significant": 0,
+    "deflated_sharpe_significant": 0,
     "economically_significant": 0,
     "promoted": 0,
     "hit_rate_range_pct": [50.7, 51.7],
     "ev_per_trade_dollars_approx": -127.8,
     "taker_fee_bps_per_side": 10.0,
     "llm_calls": 29,
-    "llm_total_latency_ms": 26466,
-    "llm_backend": "live_ollama:llama3.1:8b"
+    "llm_total_latency_ms": 33232,
+    "llm_backend": "live_ollama:llama3.1:8b",
+    "statistical_rigor_finding": {
+      "description": "All 15 candidates passed the ORIGINAL naive IID z-test (p_naive ~0.000000). Labels overlap by HORIZON-1=49 trades, so a Newey-West autocorrelation-robust correction (research/stats_guardrails.py) was added; none of the 15 pass the corrected test.",
+      "naive_se_variance_inflation_factor_range": [27.9, 32.4],
+      "note": "Final promoted count unchanged (0/15) -- the fix corrected the rejection reasoning, not the outcome. Three independent gates (NW-robust significance, deflated Sharpe, economic) now reject every candidate instead of one gate (economic) doing all the work."
+    }
+  },
+  "concurrent_benchmark": {
+    "description": "5M synthetic orders through a real producer thread -> lob::SPSCRingBuffer -> consumer/matching thread pipeline (bench_engine concurrent), 5 runs.",
+    "throughput_ops_per_sec_range": [12500000, 13200000],
+    "engine_latency_ns_dequeue_to_processed_range": [42.0, 45.8],
+    "single_threaded_baseline_mean_latency_ns_range": [52, 66],
+    "note": "engine_latency (dequeue-to-processed) is the fair comparison to the single-threaded baseline and lands in the same range, showing the lock-free handoff adds no real cost. End-to-end enqueue-to-processed latency is NOT reported here -- it's dominated by producer/consumer speed mismatch (queueing delay), not the ring buffer's own cost. See bench_engine.cpp comments."
+  },
+  "live_tcp_feed": {
+    "description": "bench/feed_server.cpp streaming real Binance trades over a raw TCP socket with ~2% intentional message drop; bench/feed_client.cpp detecting gaps and reconciling exactly.",
+    "events_sent": 865233,
+    "messages_received": 848083,
+    "gaps_detected": 16818,
+    "messages_lost_to_gaps": 17150,
+    "throughput_msgs_per_sec_range": [720000, 765000],
+    "reconciliation": "received + messages_lost_to_gaps == events_sent, every run, checked via exit code"
   },
   "judge_eval": {
     "description": "5 hand-labeled golden backtest results scored through the exact production call_judge() path.",

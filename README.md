@@ -32,8 +32,14 @@ honest ones where a change was a real but mixed result, not a clean win).
 - **pybind11 bindings** exposing the real C++ engine to Python, verified with a separate
   Python-side correctness suite driven through the binding itself.
 - Agentic research loop (LangGraph) that proposes/backtests/judges book-imbalance signal variants
-  **against the real engine** (not a standalone computation), gated by a three-part guardrail:
-  Bonferroni-corrected statistical significance, a transaction-cost floor, and a required rationale.
+  **against the real engine** (not a standalone computation), gated by a four-part guardrail:
+  Bonferroni-corrected AND Newey-West autocorrelation-robust statistical significance, a deflated
+  Sharpe ratio test, a transaction-cost floor, and a required rationale.
+- **Lock-free SPSC ring buffer** (`include/lob/spsc_ring_buffer.hpp`) decoupling ingest from
+  matching across two real threads — engine-side latency statistically matches the single-threaded
+  baseline, proven correct under a real concurrent stress test (20M values, checked for gaps/reorder).
+- **Live TCP feed handler** (`bench/feed_server.cpp`/`feed_client.cpp`) streaming real trade data
+  over a real socket with sequence-gap detection — every gap detected and exactly reconciled.
 - **Schema-validated structured outputs** (pydantic) for both the propose and judge LLM steps —
   malformed or off-schema LLM responses are rejected and fall back to a deterministic default, never
   silently coerced.
@@ -56,9 +62,9 @@ honest ones where a change was a real but mixed result, not a clean win).
   `propose` is second (11.3s), and the C++-backed `backtest`/`guardrail` steps are sub-millisecond —
   the LLM, not the engine, is the bottleneck, which is the correct shape for this kind of system.
 
-**Not yet implemented (see [Roadmap](#roadmap)):** deflated-Sharpe / autocorrelation-robust
-significance testing beyond the current Bonferroni z-test; live market-data feed handling; a hosted
-tracing backend (Langfuse/LangSmith) in place of the self-built tracer.
+**Not yet implemented (see [Roadmap](#roadmap)):** a hosted tracing backend (Langfuse/LangSmith) in
+place of the self-built tracer; a real exchange WebSocket/FIX wire protocol (the live feed handler
+above uses a custom framed TCP protocol over real trade data, not a real exchange's actual format).
 
 ## Architecture
 
@@ -130,6 +136,49 @@ flow against a seeded, periodically-replenished resting book: ~14.1M-14.5M order
 [`bench/csv_replay.hpp`](bench/csv_replay.hpp) for the exact, honestly-scoped replay methodology
 (real trade prints driving realistic order flow, not a full L2/L3 book reconstruction).
 
+### Concurrency: lock-free SPSC ring buffer
+
+`include/lob/spsc_ring_buffer.hpp` decouples ingest from matching with a bounded, cache-line-padded
+single-producer/single-consumer lock-free queue — correctness proven in
+[`tests/test_spsc_ring_buffer.cpp`](tests/test_spsc_ring_buffer.cpp), including a real two-thread
+stress test pushing/popping 20M sequential values and checking for gaps or reordering (the actual
+failure mode a broken lock-free queue produces under real concurrency, not something a
+single-threaded test can catch).
+
+`bench_engine concurrent` wires it into a real producer thread → ring buffer → consumer/matching
+thread pipeline (5M synthetic orders, 5 runs):
+
+| Metric | Value |
+|---|---|
+| Throughput (2 real OS threads) | ~12.5M-13.2M ops/sec (~87% of single-threaded peak) |
+| Engine latency, dequeue→processed | ~42-46 ns — statistically indistinguishable from the single-threaded baseline |
+
+**What this does and doesn't claim:** the fair, apples-to-apples number is engine-side latency
+(dequeue to processed), which lands in the same range as the single-threaded benchmark — proof the
+lock-free handoff adds no real cost to the matching hot path. End-to-end enqueue-to-processed
+latency is deliberately *not* reported as a "latency win": the producer here replays pre-generated
+ops (far cheaper per-item than real matching), so it races ahead of the consumer and that number
+mostly reflects consumer backlog, not the ring buffer's own cost. Both are measured and labeled
+separately in the benchmark output rather than conflated into one misleading figure.
+
+### Live TCP feed handler with sequence-gap detection
+
+`bench/feed_server.cpp` streams real Binance trades over a raw TCP socket as a sequence-numbered
+framed protocol (`include/lob/tcp_feed.hpp`), deliberately dropping ~2% of messages to simulate
+real transport loss. `bench/feed_client.cpp` detects every gap by sequence-number jump, keeps
+processing rather than crashing or silently missing trades, and feeds valid messages into the real
+matching engine.
+
+Full 865,233-trade run: **~720K-765K msgs/sec** sustained over real TCP between two real processes,
+**16,818 gaps detected** across 17,150 messages actually dropped by the server, reconciling exactly
+every run (`received + lost == sent`, checked via exit code, not just eyeballed).
+
+**Honestly scoped:** this streams real trade prints (not a full L2 snapshot+diff protocol, which
+free Binance data doesn't provide — same limitation already documented for the in-process replay
+above) over a custom framed protocol, not a real exchange's FIX/WebSocket wire format. The
+gap-detection and reconciliation logic is the real, general problem every feed handler solves; the
+wire protocol itself makes no claim to be anyone's real exchange protocol.
+
 ### Agentic research loop (engine-backed)
 
 The signal is **top-of-book quantity imbalance** — `(best_bid_qty - best_ask_qty) / (best_bid_qty +
@@ -139,18 +188,32 @@ maintained book, which is what Phases 1-4 built. See
 [`research/engine_backtest.py`](research/engine_backtest.py).
 
 One full engine replay of 502,015 deduplicated real trades (once per run — the expensive,
-path-dependent part) processes at **~1M events/sec** (0.50s wall time), with 51.8% of replayed
+path-dependent part) processes at **~1.06M events/sec** (0.47s wall time), with 51.8% of replayed
 trades matching top-of-book. 15 EMA-smoothing-window variants of the imbalance signal are then
-swept cheaply over the cached engine-computed series (no re-running the engine per iteration) — all
-15 passed the **statistical** guardrail (Bonferroni-corrected out-of-sample significance, held-out
-hit rates consistently 50.7%-51.7%), but **0 of 15 passed the economic guardrail** added in Phase 5:
-after a modeled 0.10%/side taker fee (Binance's standard, non-VIP tier), expected value per trade
-was consistently around **-$127.8**, dominated by the round-trip fee on a ~$63K asset versus the
-signal's tiny edge. This is the guardrail working exactly as intended — catching a statistically
-real signal that is not economically tradeable — and is a stronger, more credible research result
-than a "promoted" signal would have been. See
-[`research/engine_backtest.py:economic_stats`](research/engine_backtest.py) for the exact
-(deliberately simple, disclosed-as-simple) cost model.
+swept cheaply over the cached engine-computed series (no re-running the engine per iteration),
+held-out hit rates consistently 50.7%-51.7%.
+
+**Statistical guardrail — a real finding, not just a rejection.** The original guardrail tested
+significance with a naive IID z-test; the labels here overlap by HORIZON-1=49 trades (each asks "did
+price move over the next 50 trades"), so consecutive test samples are serially correlated by
+construction, and a naive test understates the true standard error. All 15 candidates would have
+**passed** that naive test (`p_naive` ≈ 0.000000, "highly significant"). Replacing it with a
+Newey-West autocorrelation-robust test (`research/stats_guardrails.py`, lag = HORIZON-1) revealed
+the naive standard error was understated by a **28-32x variance inflation factor** — every candidate
+that looked significant was an artifact of unmodeled label overlap, not a real edge. A second,
+independent gate — deflated Sharpe ratio (Bailey & López de Prado, 2014), correcting for the
+selection bias of trying 15 candidates in one session plus non-normal trade-PnL skew/kurtosis — also
+rejects all 15 (`dsr` ≈ 0). **0 of 15 passed the economic guardrail** either: after a modeled
+0.10%/side taker fee (Binance's standard, non-VIP tier), expected value per trade was consistently
+around **-$127.8**, dominated by the round-trip fee on a ~$63K asset versus the signal's tiny edge.
+Final promoted count is unchanged (0/15) — the fix didn't change the outcome, it made the rejection
+reasoning itself correct, and three independent gates now agree instead of one gate doing all the
+work. This is the guardrail working exactly as intended — catching first a statistically-looking but
+uneconomic signal, then catching that "statistically-looking" itself needed a harder look — and is a
+stronger, more credible research result than a "promoted" signal would have been. See
+[`research/engine_backtest.py:economic_stats`](research/engine_backtest.py) and
+[`research/stats_guardrails.py`](research/stats_guardrails.py) for the exact (deliberately simple,
+disclosed-as-simple) cost model and statistical corrections.
 
 Propose/judge steps ran live against a **local Ollama model** (`llama3.1:8b`, real HTTP calls, real
 latency — 29 live calls in the 15-window run, ~26.5s total). The propose step genuinely parses and can
@@ -301,11 +364,21 @@ research/.venv/bin/python research/test_hitl.py
 # 6. Judge eval harness (golden dataset, regression-testable)
 research/.venv/bin/python research/eval_judge.py
 
-# 7. Dashboard (renders everything above, plus a live-benchmark button)
+# 7. Concurrent lock-free ring buffer pipeline (5M orders, 2 real threads)
+./build/bench_engine concurrent 5000000 42 0.3
+
+# 8. Live TCP feed handler (real socket I/O, sequence-gap detection)
+./build/feed_server 18811 data/BTCUSDT-aggTrades-2026-07-10.csv 0 0.02 &
+./build/feed_client 127.0.0.1 18811 865233
+
+# 9. Statistical guardrail correctness (Newey-West + deflated Sharpe vs. known cases)
+research/.venv/bin/python research/test_stats_guardrails.py
+
+# 10. Dashboard (renders everything above, plus a live-benchmark button)
 research/.venv/bin/pip install -r web/requirements.txt
 research/.venv/bin/python web/server.py   # open http://localhost:8000
 
-# 8. Fast end-to-end check (everything above, at smoke scale, in one script)
+# 11. Fast end-to-end check (everything above, at smoke scale, in one script)
 ./scripts/ci.sh
 ```
 
@@ -313,17 +386,26 @@ research/.venv/bin/python web/server.py   # open http://localhost:8000
 
 Not yet built. Listed here for scope/transparency, not implied as done.
 
-- **Phase 5 remainder — more rigorous statistics.** Deflated Sharpe / proper multiple-testing
-  correction beyond Bonferroni, autocorrelation-robust significance testing (block bootstrap or
-  Newey-West) beyond the same-timestamp deduplication already applied.
 - **Phase 7 remainder — hosted observability backend.** Swap the self-built span tracer for a real
   hosted platform (Langfuse/LangSmith) — the span shape is already compatible; this needs an account
   this environment can't sign up for. Also: a real cost-optimization pass (the current setup uses a
   free local model with no per-token dollar cost to optimize against; a hosted-API cost/latency
   before-after comparison is the natural next demonstration once Phase 7's Anthropic path is live).
-- **Optional stretch:** live WebSocket/TCP market-data feed handler; ML micro-price predictor.
+- **Optional stretch:** ML micro-price predictor; real exchange WebSocket/FIX wire protocol (the
+  current live feed handler uses a custom framed TCP protocol over real trade data, not a real
+  exchange's actual wire format — see Results above).
+- **Residual tail-latency noise** in the pooled allocator (see Allocator optimization above) — the
+  free list's own backing vector occasionally reallocating under growth; `reserve()` helps but
+  doesn't fully eliminate it. A fixed-capacity ring/stack replacement is the next real target.
 
 **Done:**
+- ~~Lock-free SPSC ring buffer + concurrent ingest/matching pipeline~~
+  (`include/lob/spsc_ring_buffer.hpp`, `tests/test_spsc_ring_buffer.cpp`, `bench_engine concurrent`)
+  — see Results above.
+- ~~Live TCP feed handler with sequence-gap detection~~ (`bench/feed_server.cpp`,
+  `bench/feed_client.cpp`, `include/lob/tcp_feed.hpp`) — see Results above.
+- ~~Phase 5 remainder — autocorrelation-robust + deflated-Sharpe statistics~~
+  (`research/stats_guardrails.py`) — see Results above.
 - ~~Phase 4 — Real Python/C++ binding~~ (`python/lob_bindings.cpp`, `research/engine_backtest.py`)
   — the agent backtests against the real matching engine, not a standalone computation.
 - ~~Phase 5 core — transaction-cost floor + required rationale~~ (`guardrail_node` in
@@ -344,11 +426,14 @@ Not yet built. Listed here for scope/transparency, not implied as done.
 ## Repo Layout
 
 ```
-include/lob/        C++ order book / matching engine (header-only)
-tests/               Correctness test suite
-bench/               Benchmark harness (synthetic A/B + real-data replay) and committed results
+include/lob/        C++ order book / matching engine (header-only), SPSC lock-free ring buffer,
+                     TCP feed protocol framing
+tests/               Correctness test suite (order book + SPSC ring buffer, incl. concurrent stress test)
+bench/               Benchmark harness (synthetic A/B, real-data replay, concurrent pipeline) and
+                     committed results; live TCP feed server/client
 python/              pybind11 bindings exposing the engine to Python, + binding correctness tests
-research/            Agentic loop (LangGraph), engine-backed backtester, LLM backend, schemas,
+research/            Agentic loop (LangGraph), engine-backed backtester, statistical guardrails
+                     (Bonferroni, Newey-West, deflated Sharpe), LLM backend, schemas,
                      MCP server + client test, HITL interrupt/resume test, judge eval harness,
                      span tracer
 web/                 Dashboard: FastAPI backend (web/server.py), static HTML/CSS/JS frontend,
