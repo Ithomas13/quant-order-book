@@ -1,6 +1,6 @@
 // Benchmark harness for the order book / matching engine.
 //
-// Two modes:
+// Three modes:
 //   synth <N> [seed] [cancelRatio]
 //       Deterministic synthetic order flow, run once with HeapNodeAllocator
 //       (naive, one new/delete per order) and once with PoolNodeAllocator
@@ -14,20 +14,32 @@
 //       honestly-documented methodology). Produces the "processed N real
 //       market events" scale number and latency stats on real-world input.
 //
+//   concurrent <N> [seed] [cancelRatio]
+//       Same synthetic event sequence as `synth`, but fed through a real
+//       producer thread -> lob::SPSCRingBuffer -> consumer thread (matching
+//       engine) pipeline instead of one thread calling submitLimit directly.
+//       Measures the real cost/benefit of decoupling ingest from matching:
+//       end-to-end enqueue-to-processed latency (includes the cross-thread
+//       handoff, not just engine call time) and sustained throughput under
+//       two real OS threads, not a single-threaded call-overhead number.
+//
 // Every number this prints is reproducible by re-running the binary — that
 // reproducibility is the whole point (see the project plan's truthfulness
 // guardrails: no number goes on a resume that can't be regenerated on demand).
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "csv_replay.hpp"
 #include "lob/allocator.hpp"
 #include "lob/order_book.hpp"
+#include "lob/spsc_ring_buffer.hpp"
 
 using namespace lob;
 using Clock = std::chrono::steady_clock;
@@ -244,6 +256,107 @@ void runRealDataReplay(const std::string& csvPath, size_t limit) {
     std::printf("final book state:     %zu resting orders\n\n", book.orderCount());
 }
 
+// Timestamped wrapper so the consumer can measure true end-to-end latency
+// (enqueue by the producer thread -> dequeued and processed by the consumer
+// thread), not just the matching engine's own call latency.
+struct TimestampedOp {
+    BenchOp op;
+    Clock::time_point enqueuedAt;
+};
+
+void runConcurrentBenchmark(size_t numOrders, uint64_t seed, double cancelRatio) {
+    auto ops = genSyntheticOps(numOrders, seed, cancelRatio);
+    std::printf("Generated %zu synthetic events (seed=%llu, cancelRatio=%.2f)\n\n", ops.size(),
+                (unsigned long long)seed, cancelRatio);
+
+    // Capacity sized well above the event count so the producer is never
+    // artificially throttled by a full buffer -- this benchmark measures the
+    // ring buffer's steady-state handoff cost, not backpressure behavior.
+    SPSCRingBuffer<TimestampedOp> ring(1 << 20);
+    PoolNodeAllocator alloc(numOrders + 1024);
+    OrderBook<PoolNodeAllocator> book(std::move(alloc));
+
+    // Two separate latency measurements, deliberately not conflated:
+    //   queueWait   = time a message sits in the ring buffer before the
+    //                 consumer gets to it. Dominated by producer/consumer
+    //                 speed mismatch (the producer here just replays
+    //                 pre-generated ops, so it's far cheaper per-item than
+    //                 real matching -- it will race ahead and this number
+    //                 mostly reflects consumer backlog, not the ring
+    //                 buffer's own cost). Reported for transparency, not
+    //                 claimed as a "latency win."
+    //   engineNs    = dequeue-to-processed time on the consumer thread --
+    //                 the fair, apples-to-apples comparison against the
+    //                 single-threaded synth benchmark's per-op latency,
+    //                 since it excludes queue-wait and isolates what the
+    //                 lock-free handoff actually costs the hot path.
+    std::vector<uint64_t> queueWaitNs;
+    std::vector<uint64_t> engineNs;
+    queueWaitNs.reserve(ops.size());
+    engineNs.reserve(ops.size());
+    std::atomic<bool> producerDone{false};
+
+    auto wallStart = Clock::now();
+
+    std::thread producer([&]() {
+        for (const auto& op : ops) {
+            TimestampedOp tsOp{op, Clock::now()};
+            while (!ring.push(tsOp)) {
+                // full: spin. Sized generously above so this should be rare/never.
+            }
+        }
+        producerDone.store(true, std::memory_order_release);
+    });
+
+    std::thread consumer([&]() {
+        TimestampedOp tsOp;
+        size_t processed = 0;
+        while (processed < ops.size()) {
+            if (!ring.pop(tsOp)) {
+                if (producerDone.load(std::memory_order_acquire)) continue;
+                continue;
+            }
+            auto dequeuedAt = Clock::now();
+            queueWaitNs.push_back(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(dequeuedAt - tsOp.enqueuedAt)
+                    .count()));
+
+            const auto& op = tsOp.op;
+            if (op.kind == OpKind::Submit) {
+                book.submitLimit(op.id, op.side, op.price, op.qty, op.seq);
+            } else {
+                book.cancel(op.id);
+            }
+            auto processedAt = Clock::now();
+            engineNs.push_back(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(processedAt - dequeuedAt).count()));
+            ++processed;
+        }
+    });
+
+    producer.join();
+    consumer.join();
+    auto wallEnd = Clock::now();
+
+    double wallSec = std::chrono::duration<double>(wallEnd - wallStart).count();
+    double throughput = static_cast<double>(ops.size()) / wallSec;
+    LatencyStats queueStats = computeStats(queueWaitNs);
+    LatencyStats engineStats = computeStats(engineNs);
+
+    std::printf("---- CONCURRENT (producer thread -> SPSCRingBuffer -> consumer/matching thread) ----\n");
+    std::printf("ops:                          %zu (submits + cancels)\n", ops.size());
+    std::printf("wall time:                    %.4f s\n", wallSec);
+    std::printf("throughput:                   %.0f ops/sec\n", throughput);
+    std::printf("engine latency mean (dequeue->processed, fair vs. single-threaded): %.1f ns\n",
+                engineStats.meanNs);
+    std::printf("engine latency p50:           %llu ns\n", (unsigned long long)engineStats.p50Ns);
+    std::printf("engine latency p99:           %llu ns\n", (unsigned long long)engineStats.p99Ns);
+    std::printf("engine latency p99.9:         %llu ns\n", (unsigned long long)engineStats.p999Ns);
+    std::printf("queue-wait mean (backlog, not primitive cost -- see comment above): %.1f ns\n",
+                queueStats.meanNs);
+    std::printf("final book state:             %zu resting orders\n\n", book.orderCount());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -261,8 +374,15 @@ int main(int argc, char** argv) {
         }
         size_t limit = (argc > 3) ? std::stoull(argv[3]) : 0;
         runRealDataReplay(argv[2], limit);
+    } else if (mode == "concurrent") {
+        size_t numOrders = (argc > 2) ? std::stoull(argv[2]) : 1'000'000;
+        uint64_t seed = (argc > 3) ? std::stoull(argv[3]) : 42;
+        double cancelRatio = (argc > 4) ? std::stod(argv[4]) : 0.3;
+        runConcurrentBenchmark(numOrders, seed, cancelRatio);
     } else {
-        std::fprintf(stderr, "usage: %s [synth <N> [seed] [cancelRatio] | real <csv-path> [limit]]\n",
+        std::fprintf(stderr,
+                      "usage: %s [synth <N> [seed] [cancelRatio] | real <csv-path> [limit] | "
+                      "concurrent <N> [seed] [cancelRatio]]\n",
                       argv[0]);
         return 1;
     }

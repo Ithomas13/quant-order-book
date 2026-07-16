@@ -10,24 +10,50 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 pass() { echo "  [PASS] $1"; }
 fail() { echo "  [FAIL] $1"; exit 1; }
 
-echo "== 1/9 C++ build =="
+echo "== 1/12 C++ build =="
 make clean >/dev/null
 make all
 pass "C++ build"
 
 echo
-echo "== 2/9 C++ correctness tests =="
+echo "== 2/12 C++ correctness tests =="
 ./build/test_order_book || fail "correctness tests"
 pass "correctness tests"
 
 echo
-echo "== 3/9 Benchmark smoke test (small N, just checking it runs and produces sane output) =="
-SYNTH_OUT=$(./build/bench_engine synth 5000 1 0.3)
-echo "$SYNTH_OUT" | grep -q "allocator overflow allocs: 0" || fail "synthetic benchmark sanity"
-pass "synthetic benchmark smoke test"
+echo "== 3/12 SPSC lock-free ring buffer correctness (incl. concurrent stress test) =="
+./build/test_spsc_ring_buffer || fail "SPSC ring buffer tests"
+pass "SPSC ring buffer tests"
 
 echo
-echo "== 4/9 Python bindings smoke test =="
+echo "== 4/12 Benchmark smoke test (small N, just checking it runs and produces sane output) =="
+SYNTH_OUT=$(./build/bench_engine synth 5000 1 0.3)
+echo "$SYNTH_OUT" | grep -q "allocator overflow allocs: 0" || fail "synthetic benchmark sanity"
+CONC_OUT=$(./build/bench_engine concurrent 5000 1 0.3)
+echo "$CONC_OUT" | grep -q "throughput" || fail "concurrent benchmark sanity"
+pass "synthetic + concurrent benchmark smoke test"
+
+echo
+echo "== 5/12 Live TCP feed handler (real socket I/O, sequence-gap detection + reconciliation) =="
+TESTCSV="data/ci_smoke_trades.csv"
+if [ ! -f "$TESTCSV" ] && [ -d "research/.venv" ]; then
+    research/.venv/bin/python scripts/make_smoke_csv.py "$TESTCSV"
+fi
+if [ -f "$TESTCSV" ]; then
+    EXPECTED=$(wc -l < "$TESTCSV" | tr -d ' ')
+    PORT=$((18800 + RANDOM % 500))
+    ./build/feed_server "$PORT" "$TESTCSV" 0 0.02 >/tmp/feed_server_ci.log 2>&1 &
+    SERVER_PID=$!
+    sleep 0.3
+    ./build/feed_client 127.0.0.1 "$PORT" "$EXPECTED" || fail "TCP feed client (gap reconciliation mismatch)"
+    wait "$SERVER_PID" || true
+    pass "live TCP feed handler (gap detection reconciled exactly)"
+else
+    echo "  [SKIP] no smoke CSV available"
+fi
+
+echo
+echo "== 6/12 Python bindings smoke test =="
 if [ -f "python/build_ext.sh" ] && [ -d "research/.venv" ]; then
     bash python/build_ext.sh >/dev/null
     research/.venv/bin/python python/test_bindings.py || fail "pybind11 bindings smoke test"
@@ -37,7 +63,7 @@ else
 fi
 
 echo
-echo "== 5/9 Human-in-the-loop interrupt/resume test (forced scenario, real LangGraph mechanics) =="
+echo "== 7/12 Human-in-the-loop interrupt/resume test (forced scenario, real LangGraph mechanics) =="
 if [ -f "research/test_hitl.py" ] && [ -d "research/.venv" ]; then
     research/.venv/bin/python research/test_hitl.py || fail "HITL interrupt/resume test"
     pass "HITL interrupt/resume test"
@@ -46,7 +72,7 @@ else
 fi
 
 echo
-echo "== 6/9 MCP server test (real stdio client/server round trip) =="
+echo "== 8/12 MCP server test (real stdio client/server round trip) =="
 if [ -f "research/test_mcp_server.py" ] && [ -d "research/.venv" ]; then
     TESTCSV="data/ci_smoke_trades.csv"
     if [ ! -f "$TESTCSV" ]; then
@@ -59,7 +85,16 @@ else
 fi
 
 echo
-echo "== 7/9 Agent loop smoke test (tiny run, real code path, not full-scale) =="
+echo "== 9/12 Statistical guardrail correctness (Newey-West + deflated Sharpe vs. known synthetic cases) =="
+if [ -f "research/test_stats_guardrails.py" ] && [ -d "research/.venv" ]; then
+    (cd research && ../research/.venv/bin/python test_stats_guardrails.py) || fail "stats guardrail tests"
+    pass "stats guardrail tests"
+else
+    echo "  [SKIP] stats guardrail tests not present yet"
+fi
+
+echo
+echo "== 10/12 Agent loop smoke test (tiny run, real code path, not full-scale) =="
 if [ -d "research/.venv" ] && [ -f "research/signal_agent.py" ]; then
     TESTCSV="data/ci_smoke_trades.csv"
     if [ ! -f "$TESTCSV" ]; then
@@ -74,7 +109,7 @@ else
 fi
 
 echo
-echo "== 8/9 Judge eval harness (golden dataset, informational — does not gate on LLM reasoning quality) =="
+echo "== 11/12 Judge eval harness (golden dataset, informational — does not gate on LLM reasoning quality) =="
 if [ -f "research/eval_judge.py" ] && [ -d "research/.venv" ]; then
     research/.venv/bin/python research/eval_judge.py || fail "judge eval harness failed to run"
     pass "judge eval harness ran (see pass rate above — informational, not a hard gate)"
@@ -83,7 +118,7 @@ else
 fi
 
 echo
-echo "== 9/9 Dashboard API test (in-process, includes a real live-benchmark subprocess call) =="
+echo "== 12/12 Dashboard API test (in-process, includes a real live-benchmark subprocess call) =="
 if [ -f "web/test_server.py" ] && [ -d "research/.venv" ]; then
     research/.venv/bin/pip show fastapi >/dev/null 2>&1 || research/.venv/bin/pip install --quiet -r web/requirements.txt
     research/.venv/bin/python web/test_server.py || fail "dashboard API test"
