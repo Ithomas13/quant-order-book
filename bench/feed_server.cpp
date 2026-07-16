@@ -1,9 +1,11 @@
 // Streams real Binance aggTrades over a raw TCP socket as a sequence-numbered
-// FeedMessage stream, one connection at a time. Deliberately drops a
-// configurable fraction of messages (simulating real packet/UDP-multicast
-// loss -- the client never sees the skipped sequence numbers, exactly like a
-// real feed with lossy transport) so the client's gap-detection path is
-// exercised against a real, non-contrived failure, not a synthetic unit test.
+// FIX 4.4 Market Data Incremental Refresh stream (see include/lob/fix_protocol.hpp
+// for exactly what's real FIX vs. simplified), one connection at a time.
+// Deliberately drops a configurable fraction of messages (simulating real
+// packet/UDP-multicast loss -- the client never sees the skipped sequence
+// numbers, exactly like a real feed with lossy transport) so the client's
+// gap-detection path is exercised against a real, non-contrived failure, not
+// a synthetic unit test.
 //
 // usage: feed_server <port> <csv-path> [limit] [dropRatio]
 
@@ -17,6 +19,7 @@
 #include <unistd.h>
 
 #include "csv_replay.hpp"
+#include "lob/fix_protocol.hpp"
 #include "lob/tcp_feed.hpp"
 
 int main(int argc, char** argv) {
@@ -70,13 +73,14 @@ int main(int argc, char** argv) {
             ++dropped; // intentionally never sent -- client must notice the seq gap
             continue;
         }
-        lob::FeedMessage msg;
-        msg.seq = seq;
-        msg.side = static_cast<uint8_t>(ev.aggressorSide);
-        msg.price = ev.price;
-        msg.qty = ev.qty;
-        msg.transactTimeUs = ev.transactTimeUs;
-        if (!lob::sendFeedMessage(clientFd, msg)) {
+        lob::FixTradeFields f;
+        f.seq = seq;
+        f.side = (ev.aggressorSide == lob::Side::Buy) ? '1' : '2'; // real FIX Side codes
+        f.price = ev.price;
+        f.qty = ev.qty;
+        f.transactTimeUs = ev.transactTimeUs;
+        std::string encoded = lob::encodeFixTrade(f);
+        if (!lob::writeExact(clientFd, encoded.data(), encoded.size())) {
             std::fprintf(stderr, "feed_server: client disconnected early\n");
             break;
         }

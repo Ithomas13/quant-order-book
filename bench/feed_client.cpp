@@ -1,13 +1,16 @@
-// Connects to feed_server, consumes the sequence-numbered FeedMessage
-// stream, detects gaps (a jump in seq means the server dropped messages --
-// there is no resend/replay in this transport, so the client's job is to
-// notice, count, and keep processing rather than silently miss trades or
-// crash on the jump), and feeds every received trade into the real matching
-// engine as aggressor order flow (same submitLimit path bench_engine.cpp
-// uses for the in-process replay). Measures wall-clock throughput of the
-// full network-in-the-loop path, which is deliberately not compared to the
-// in-process replay number -- they are different things (network I/O is
-// still in the receive path here), not a before/after claim.
+// Connects to feed_server, consumes the sequence-numbered FIX 4.4 Market Data
+// Incremental Refresh stream (see include/lob/fix_protocol.hpp), detects
+// gaps (a jump in MsgSeqNum means the server dropped messages -- there is no
+// resend/ResendRequest in this transport, so the client's job is to notice,
+// count, and keep processing rather than silently miss trades or crash on
+// the jump), rejects any message with a bad checksum (a distinct corruption
+// failure mode from a sequence gap), and feeds every valid received trade
+// into the real matching engine as aggressor order flow (same submitLimit
+// path bench_engine.cpp uses for the in-process replay). Measures wall-clock
+// throughput of the full network-in-the-loop path, which is deliberately not
+// compared to the in-process replay number -- they are different things
+// (network I/O and FIX parsing are still in the receive path here), not a
+// before/after claim.
 //
 // usage: feed_client <host> <port> <expectedEventCount>
 
@@ -21,8 +24,8 @@
 #include <unistd.h>
 
 #include "lob/allocator.hpp"
+#include "lob/fix_protocol.hpp"
 #include "lob/order_book.hpp"
-#include "lob/tcp_feed.hpp"
 
 using namespace lob;
 using Clock = std::chrono::steady_clock;
@@ -77,8 +80,9 @@ int main(int argc, char** argv) {
     OrderId tradeId = 2'000'000'000;
 
     auto start = Clock::now();
-    FeedMessage msg;
-    while (lob::recvFeedMessage(fd, msg)) {
+    FixReader reader(fd);
+    FixTradeFields msg;
+    while (reader.nextMessage(msg)) {
         ++received;
         if (lastSeq != 0 && msg.seq != lastSeq + 1) {
             ++gapsDetected;
@@ -86,7 +90,8 @@ int main(int argc, char** argv) {
         }
         lastSeq = msg.seq;
 
-        auto fills = book.submitLimit(tradeId++, static_cast<Side>(msg.side), msg.price, msg.qty, seq++);
+        Side side = (msg.side == '1') ? Side::Buy : Side::Sell; // real FIX Side codes
+        auto fills = book.submitLimit(tradeId++, side, msg.price, msg.qty, seq++);
         if (!fills.empty()) ++matched;
 
         if (received % 2000 == 0 && book.hasBid() && book.hasAsk()) {
@@ -101,7 +106,7 @@ int main(int argc, char** argv) {
     ::close(fd);
 
     double wallSec = std::chrono::duration<double>(end - start).count();
-    std::printf("---- LIVE TCP FEED (real network I/O, sequence-gap detection) ----\n");
+    std::printf("---- LIVE FIX 4.4 FEED (real network I/O, real FIX tag=value wire format, sequence-gap detection) ----\n");
     std::printf("messages received:       %llu\n", (unsigned long long)received);
     std::printf("expected (server-side):  %llu\n", (unsigned long long)expectedCount);
     std::printf("gaps detected:           %llu (%llu total messages lost to gaps)\n",
