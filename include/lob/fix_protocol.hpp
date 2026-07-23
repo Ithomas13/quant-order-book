@@ -43,7 +43,8 @@ inline std::string formatFixedPoint(int64_t ticks, double scale, int decimals) {
 }
 
 inline int64_t parseFixedPoint(const std::string& s, double scale) {
-    return static_cast<int64_t>(std::stod(s) * scale + (std::stod(s) >= 0 ? 0.5 : -0.5));
+    const double value = std::stod(s);
+    return static_cast<int64_t>(value * scale + (value >= 0 ? 0.5 : -0.5));
 }
 
 // Builds one FIX field "tag=value\x01".
@@ -103,7 +104,13 @@ public:
             if (!readMore()) return false;
             sohAfterBodyLen = findSohFrom(bodyLenValStart);
         }
-        int bodyLen = std::stoi(buf_.substr(bodyLenValStart, sohAfterBodyLen - bodyLenValStart));
+        int bodyLen = 0;
+        try {
+            bodyLen = std::stoi(buf_.substr(bodyLenValStart, sohAfterBodyLen - bodyLenValStart));
+        } catch (...) {
+            return false;
+        }
+        if (bodyLen < 0) return false;
 
         // Total message = everything up to end of body (sohAfterBodyLen+1
         // marks start of body) + bodyLen bytes + trailing "10=XXX<SOH>" (7 bytes).
@@ -141,37 +148,41 @@ private:
     }
 
     static bool decode(const std::string& msg, FixTradeFields& out) {
-        // Verify checksum first -- a corrupt message is a distinct failure
-        // mode from a sequence gap (dropped message) and must not be
-        // silently trusted just because framing happened to parse.
-        size_t checksumFieldStart = msg.rfind("10=");
-        if (checksumFieldStart == std::string::npos) return false;
-        unsigned int claimedChecksum =
-            static_cast<unsigned int>(std::stoi(msg.substr(checksumFieldStart + 3, 3)));
-        unsigned int actualSum = 0;
-        for (size_t i = 0; i < checksumFieldStart; ++i) actualSum += static_cast<unsigned char>(msg[i]);
-        if (actualSum % 256 != claimedChecksum) return false;
+        try {
+            // Verify checksum first -- a corrupt message is a distinct failure
+            // mode from a sequence gap (dropped message) and must not be
+            // silently trusted just because framing happened to parse.
+            size_t checksumFieldStart = msg.rfind("10=");
+            if (checksumFieldStart == std::string::npos) return false;
+            unsigned int claimedChecksum =
+                static_cast<unsigned int>(std::stoi(msg.substr(checksumFieldStart + 3, 3)));
+            unsigned int actualSum = 0;
+            for (size_t i = 0; i < checksumFieldStart; ++i) actualSum += static_cast<unsigned char>(msg[i]);
+            if (actualSum % 256 != claimedChecksum) return false;
 
-        auto fieldValue = [&](int tag) -> std::string {
-            std::string key = std::to_string(tag) + "=";
-            size_t pos = 0;
-            while (pos < msg.size()) {
-                size_t sohPos = msg.find(kSOH, pos);
-                if (sohPos == std::string::npos) break;
-                std::string field = msg.substr(pos, sohPos - pos);
-                if (field.rfind(key, 0) == 0) return field.substr(key.size());
-                pos = sohPos + 1;
-            }
-            return "";
-        };
+            auto fieldValue = [&](int tag) -> std::string {
+                std::string key = std::to_string(tag) + "=";
+                size_t pos = 0;
+                while (pos < msg.size()) {
+                    size_t sohPos = msg.find(kSOH, pos);
+                    if (sohPos == std::string::npos) break;
+                    std::string field = msg.substr(pos, sohPos - pos);
+                    if (field.rfind(key, 0) == 0) return field.substr(key.size());
+                    pos = sohPos + 1;
+                }
+                return "";
+            };
 
-        out.seq = std::stoull(fieldValue(34));
-        out.transactTimeUs = std::stoull(fieldValue(52));
-        out.price = parseFixedPoint(fieldValue(270), 100.0);
-        out.qty = parseFixedPoint(fieldValue(271), 1e8);
-        std::string sideStr = fieldValue(54);
-        out.side = sideStr.empty() ? '1' : sideStr[0];
-        return true;
+            out.seq = std::stoull(fieldValue(34));
+            out.transactTimeUs = std::stoull(fieldValue(52));
+            out.price = parseFixedPoint(fieldValue(270), 100.0);
+            out.qty = parseFixedPoint(fieldValue(271), 1e8);
+            std::string sideStr = fieldValue(54);
+            out.side = sideStr.empty() ? '1' : sideStr[0];
+            return true;
+        } catch (...) {
+            return false;
+        }
     }
 
     int fd_;

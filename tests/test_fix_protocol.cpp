@@ -40,6 +40,29 @@ FixTradeFields sampleFields(uint64_t seq) {
     return f;
 }
 
+void rewriteChecksum(std::string& msg) {
+    size_t checksumFieldStart = msg.rfind("10=");
+    unsigned int sum = 0;
+    for (size_t i = 0; i < checksumFieldStart; ++i) sum += static_cast<unsigned char>(msg[i]);
+
+    char checksumBuf[4];
+    std::snprintf(checksumBuf, sizeof(checksumBuf), "%03u", sum % 256);
+    msg.replace(checksumFieldStart + 3, 3, checksumBuf);
+}
+
+bool decodeSingleMessage(const std::string& encoded, FixTradeFields& decoded) {
+    int sockets[2];
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) return false;
+    ::write(sockets[0], encoded.data(), encoded.size());
+
+    FixReader reader(sockets[1]);
+    bool ok = reader.nextMessage(decoded);
+
+    ::close(sockets[0]);
+    ::close(sockets[1]);
+    return ok;
+}
+
 void test_encode_decode_round_trip() {
     std::string encoded = encodeFixTrade(sampleFields(42));
 
@@ -83,6 +106,27 @@ void test_checksum_corruption_detected() {
 
     ::close(sockets[0]);
     ::close(sockets[1]);
+}
+
+void test_malformed_body_length_fails_cleanly() {
+    std::string encoded = encodeFixTrade(sampleFields(8));
+    size_t bodyLenStart = encoded.find("9=") + 2;
+    size_t bodyLenEnd = encoded.find(kSOH, bodyLenStart);
+    encoded.replace(bodyLenStart, bodyLenEnd - bodyLenStart, bodyLenEnd - bodyLenStart, 'x');
+
+    FixTradeFields decoded;
+    check(!decodeSingleMessage(encoded, decoded), "malformed BodyLength should fail cleanly without throwing");
+}
+
+void test_malformed_numeric_field_fails_cleanly() {
+    std::string encoded = encodeFixTrade(sampleFields(9));
+    size_t priceStart = encoded.find("270=") + 4;
+    size_t priceEnd = encoded.find(kSOH, priceStart);
+    encoded.replace(priceStart, priceEnd - priceStart, "BADPRICE");
+    rewriteChecksum(encoded);
+
+    FixTradeFields decoded;
+    check(!decodeSingleMessage(encoded, decoded), "malformed numeric field should fail cleanly after checksum passes");
 }
 
 // The failure mode a fixed-size binary struct never has to handle: the OS
@@ -136,6 +180,8 @@ void test_multiple_messages_in_one_read() {
 int main() {
     test_encode_decode_round_trip();
     test_checksum_corruption_detected();
+    test_malformed_body_length_fails_cleanly();
+    test_malformed_numeric_field_fails_cleanly();
     test_message_split_across_multiple_reads();
     test_multiple_messages_in_one_read();
 
