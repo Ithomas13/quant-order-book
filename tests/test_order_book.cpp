@@ -144,6 +144,22 @@ void test_reduce_qty() {
     checkEq<Qty>(fills[0].qty, 4, "fill should reflect the reduced quantity, not the original");
 }
 
+// Duplicate order IDs must be rejected before they can overwrite the location map.
+void test_duplicate_order_id_is_rejected() {
+    Book book = makeBook();
+    book.submitLimit(1, Side::Sell, 100, 5, 1);
+
+    auto fills = book.submitLimit(1, Side::Sell, 101, 7, 2);
+    check(fills.empty(), "duplicate id submit should not generate fills");
+    checkEq<size_t>(book.orderCount(), 1, "duplicate id submit should not add a second resting order");
+    checkEq<Price>(book.bestAsk(), 100, "original order price should remain authoritative");
+    checkEq<Qty>(book.bestAskQty(), 5, "original order qty should remain authoritative");
+
+    check(book.cancel(1), "original order should remain cancellable after duplicate submit");
+    check(!book.hasAsk(), "duplicate submit must not leave uncancellable ghost liquidity");
+    check(!book.hasOrder(1), "cancel should remove the original id from the location map");
+}
+
 } // namespace
 
 int main() {
@@ -155,6 +171,7 @@ int main() {
     test_cancel_then_no_match();
     test_multi_level_sweep();
     test_reduce_qty();
+    test_duplicate_order_id_is_rejected();
 
     std::printf("%d/%d checks passed\n", g_checks - g_failures, g_checks);
     if (g_failures > 0) {

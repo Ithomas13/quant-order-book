@@ -40,6 +40,10 @@ public:
     // then rests any unfilled remainder in the book. Returns the fills generated.
     std::vector<Fill> submitLimit(OrderId id, Side side, Price price, Qty qty, Timestamp seq) {
         std::vector<Fill> fills;
+        if (locations_.find(id) != locations_.end()) {
+            return fills;
+        }
+
         Qty remaining = qty;
 
         if (side == Side::Buy) {
@@ -97,6 +101,7 @@ public:
     size_t orderCount() const { return locations_.size(); }
     size_t bidLevels() const { return bids_.size(); }
     size_t askLevels() const { return asks_.size(); }
+    bool hasOrder(OrderId id) const { return locations_.find(id) != locations_.end(); }
 
     Allocator& allocator() { return alloc_; }
     const Allocator& allocator() const { return alloc_; }
