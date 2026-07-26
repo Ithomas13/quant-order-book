@@ -54,6 +54,7 @@ bool decodeSingleMessage(const std::string& encoded, FixTradeFields& decoded) {
     int sockets[2];
     if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) return false;
     ::write(sockets[0], encoded.data(), encoded.size());
+    ::shutdown(sockets[0], SHUT_WR);
 
     FixReader reader(sockets[1]);
     bool ok = reader.nextMessage(decoded);
@@ -129,6 +130,46 @@ void test_malformed_numeric_field_fails_cleanly() {
     check(!decodeSingleMessage(encoded, decoded), "malformed numeric field should fail cleanly after checksum passes");
 }
 
+void test_numeric_field_with_suffix_fails_cleanly() {
+    std::string encoded = encodeFixTrade(sampleFields(10));
+    size_t priceStart = encoded.find("270=") + 4;
+    size_t priceEnd = encoded.find(kSOH, priceStart);
+    encoded.replace(priceStart, priceEnd - priceStart, "63050.25USD");
+    rewriteChecksum(encoded);
+
+    FixTradeFields decoded;
+    check(!decodeSingleMessage(encoded, decoded), "numeric field with trailing text should fail, not parse a prefix");
+}
+
+void test_invalid_side_fails_cleanly() {
+    std::string encoded = encodeFixTrade(sampleFields(11));
+    size_t sideStart = encoded.find("54=") + 3;
+    encoded.replace(sideStart, 1, "9");
+    rewriteChecksum(encoded);
+
+    FixTradeFields decoded;
+    check(!decodeSingleMessage(encoded, decoded), "invalid FIX Side code should fail cleanly");
+}
+
+void test_non_positive_price_or_qty_fails_cleanly() {
+    std::string zeroPrice = encodeFixTrade(sampleFields(12));
+    size_t priceStart = zeroPrice.find("270=") + 4;
+    size_t priceEnd = zeroPrice.find(kSOH, priceStart);
+    zeroPrice.replace(priceStart, priceEnd - priceStart, "0.00");
+    rewriteChecksum(zeroPrice);
+
+    FixTradeFields decoded;
+    check(!decodeSingleMessage(zeroPrice, decoded), "zero price should be rejected");
+
+    std::string negativeQty = encodeFixTrade(sampleFields(13));
+    size_t qtyStart = negativeQty.find("271=") + 4;
+    size_t qtyEnd = negativeQty.find(kSOH, qtyStart);
+    negativeQty.replace(qtyStart, qtyEnd - qtyStart, "-1.00000000");
+    rewriteChecksum(negativeQty);
+
+    check(!decodeSingleMessage(negativeQty, decoded), "negative quantity should be rejected");
+}
+
 // The failure mode a fixed-size binary struct never has to handle: the OS
 // can hand a reader any chunking of the underlying bytes it wants. A
 // correct streaming parser must reassemble messages regardless.
@@ -182,6 +223,9 @@ int main() {
     test_checksum_corruption_detected();
     test_malformed_body_length_fails_cleanly();
     test_malformed_numeric_field_fails_cleanly();
+    test_numeric_field_with_suffix_fails_cleanly();
+    test_invalid_side_fails_cleanly();
+    test_non_positive_price_or_qty_fails_cleanly();
     test_message_split_across_multiple_reads();
     test_multiple_messages_in_one_read();
 

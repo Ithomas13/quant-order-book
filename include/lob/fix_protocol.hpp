@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -43,7 +44,11 @@ inline std::string formatFixedPoint(int64_t ticks, double scale, int decimals) {
 }
 
 inline int64_t parseFixedPoint(const std::string& s, double scale) {
-    const double value = std::stod(s);
+    size_t parsedChars = 0;
+    const double value = std::stod(s, &parsedChars);
+    if (parsedChars != s.size()) {
+        throw std::invalid_argument("fixed-point field contains trailing characters");
+    }
     return static_cast<int64_t>(value * scale + (value >= 0 ? 0.5 : -0.5));
 }
 
@@ -176,9 +181,12 @@ private:
             out.seq = std::stoull(fieldValue(34));
             out.transactTimeUs = std::stoull(fieldValue(52));
             out.price = parseFixedPoint(fieldValue(270), 100.0);
-            out.qty = parseFixedPoint(fieldValue(271), 1e8);
+            int64_t parsedQty = parseFixedPoint(fieldValue(271), 1e8);
+            if (out.price <= 0 || parsedQty <= 0) return false;
+            out.qty = static_cast<uint64_t>(parsedQty);
             std::string sideStr = fieldValue(54);
-            out.side = sideStr.empty() ? '1' : sideStr[0];
+            if (sideStr.size() != 1 || (sideStr[0] != '1' && sideStr[0] != '2')) return false;
+            out.side = sideStr[0];
             return true;
         } catch (...) {
             return false;
