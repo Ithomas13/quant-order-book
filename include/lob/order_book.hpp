@@ -40,6 +40,9 @@ public:
     // then rests any unfilled remainder in the book. Returns the fills generated.
     std::vector<Fill> submitLimit(OrderId id, Side side, Price price, Qty qty, Timestamp seq) {
         std::vector<Fill> fills;
+        if (price <= 0 || qty == 0) {
+            return fills;
+        }
         if (locations_.find(id) != locations_.end()) {
             return fills;
         }

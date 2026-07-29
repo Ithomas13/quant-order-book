@@ -160,6 +160,25 @@ void test_duplicate_order_id_is_rejected() {
     check(!book.hasOrder(1), "cancel should remove the original id from the location map");
 }
 
+void test_invalid_order_inputs_are_rejected() {
+    Book book = makeBook();
+
+    auto zeroQty = book.submitLimit(1, Side::Sell, 100, 0, 1);
+    check(zeroQty.empty(), "zero-quantity order should not generate fills");
+    check(!book.hasOrder(1), "zero-quantity order should not enter the location map");
+    check(!book.hasAsk(), "zero-quantity sell should not create an ask level");
+
+    auto zeroPrice = book.submitLimit(2, Side::Buy, 0, 10, 2);
+    check(zeroPrice.empty(), "zero-price order should not generate fills");
+    check(!book.hasOrder(2), "zero-price order should not enter the location map");
+    check(!book.hasBid(), "zero-price buy should not create a bid level");
+
+    auto negativePrice = book.submitLimit(3, Side::Sell, -1, 10, 3);
+    check(negativePrice.empty(), "negative-price order should not generate fills");
+    check(!book.hasOrder(3), "negative-price order should not enter the location map");
+    check(!book.hasAsk(), "negative-price sell should not create an ask level");
+}
+
 } // namespace
 
 int main() {
@@ -172,6 +191,7 @@ int main() {
     test_multi_level_sweep();
     test_reduce_qty();
     test_duplicate_order_id_is_rejected();
+    test_invalid_order_inputs_are_rejected();
 
     std::printf("%d/%d checks passed\n", g_checks - g_failures, g_checks);
     if (g_failures > 0) {
