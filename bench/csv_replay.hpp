@@ -13,7 +13,9 @@
 // claim to) reconstruct the exact historical order book depth.
 
 #include <cstdint>
+#include <cmath>
 #include <fstream>
+#include <stdexcept>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -31,6 +33,25 @@ struct TradeEvent {
 
 constexpr double kPriceScale = 100.0;   // 1 tick = $0.01
 constexpr double kQtyScale = 1e8;       // 1 unit = 1e-8 BTC (a satoshi)
+
+inline double parseDoubleStrict(const std::string& s) {
+    size_t parsedChars = 0;
+    double value = std::stod(s, &parsedChars);
+    if (parsedChars != s.size() || !std::isfinite(value)) {
+        throw std::invalid_argument("invalid numeric field");
+    }
+    return value;
+}
+
+inline uint64_t parseUnsignedStrict(const std::string& s) {
+    if (s.empty()) throw std::invalid_argument("empty unsigned field");
+    uint64_t value = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') throw std::invalid_argument("invalid unsigned field");
+        value = value * 10 + static_cast<uint64_t>(c - '0');
+    }
+    return value;
+}
 
 // Loads up to `limit` rows (0 = all). Malformed rows are skipped.
 inline std::vector<TradeEvent> loadAggTrades(const std::string& path, size_t limit = 0) {
@@ -50,15 +71,16 @@ inline std::vector<TradeEvent> loadAggTrades(const std::string& path, size_t lim
         if (cols.size() < 7) continue;
 
         try {
-            double price = std::stod(cols[1]);
-            double qty = std::stod(cols[2]);
-            uint64_t transactTimeUs = std::stoull(cols[5]);
+            double price = parseDoubleStrict(cols[1]);
+            double qty = parseDoubleStrict(cols[2]);
+            uint64_t transactTimeUs = parseUnsignedStrict(cols[5]);
+            if (price <= 0.0 || qty <= 0.0) continue;
             bool isBuyerMaker = (cols[6] == "True" || cols[6] == "true" || cols[6] == "1");
 
             TradeEvent ev;
             ev.price = static_cast<lob::Price>(price * kPriceScale + 0.5);
             ev.qty = static_cast<lob::Qty>(qty * kQtyScale + 0.5);
-            if (ev.qty == 0) ev.qty = 1; // never emit a zero-qty order
+            if (ev.price <= 0 || ev.qty == 0) continue;
             ev.aggressorSide = isBuyerMaker ? lob::Side::Sell : lob::Side::Buy;
             ev.transactTimeUs = transactTimeUs;
             events.push_back(ev);
