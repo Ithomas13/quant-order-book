@@ -119,6 +119,45 @@ void test_malformed_body_length_fails_cleanly() {
     check(!decodeSingleMessage(encoded, decoded), "malformed BodyLength should fail cleanly without throwing");
 }
 
+void test_body_length_with_suffix_fails_cleanly() {
+    std::string encoded = encodeFixTrade(sampleFields(14));
+    size_t bodyLenStart = encoded.find("9=") + 2;
+    size_t bodyLenEnd = encoded.find(kSOH, bodyLenStart);
+    encoded.insert(bodyLenEnd, "x");
+
+    FixTradeFields decoded;
+    check(!decodeSingleMessage(encoded, decoded), "BodyLength with trailing text should fail, not parse a prefix");
+}
+
+void test_bad_begin_string_fails_cleanly() {
+    std::string encoded = encodeFixTrade(sampleFields(15));
+    encoded.replace(2, 7, "FIX.4.2");
+    rewriteChecksum(encoded);
+
+    FixTradeFields decoded;
+    check(!decodeSingleMessage(encoded, decoded), "unsupported BeginString should fail cleanly");
+}
+
+void test_bad_message_type_fails_cleanly() {
+    std::string encoded = encodeFixTrade(sampleFields(16));
+    size_t msgTypeStart = encoded.find("35=") + 3;
+    encoded.replace(msgTypeStart, 1, "D");
+    rewriteChecksum(encoded);
+
+    FixTradeFields decoded;
+    check(!decodeSingleMessage(encoded, decoded), "unsupported MsgType should fail cleanly");
+}
+
+void test_bad_md_entry_type_fails_cleanly() {
+    std::string encoded = encodeFixTrade(sampleFields(17));
+    size_t entryTypeStart = encoded.find("269=") + 4;
+    encoded.replace(entryTypeStart, 1, "0");
+    rewriteChecksum(encoded);
+
+    FixTradeFields decoded;
+    check(!decodeSingleMessage(encoded, decoded), "unsupported MDEntryType should fail cleanly");
+}
+
 void test_malformed_numeric_field_fails_cleanly() {
     std::string encoded = encodeFixTrade(sampleFields(9));
     size_t priceStart = encoded.find("270=") + 4;
@@ -222,6 +261,10 @@ int main() {
     test_encode_decode_round_trip();
     test_checksum_corruption_detected();
     test_malformed_body_length_fails_cleanly();
+    test_body_length_with_suffix_fails_cleanly();
+    test_bad_begin_string_fails_cleanly();
+    test_bad_message_type_fails_cleanly();
+    test_bad_md_entry_type_fails_cleanly();
     test_malformed_numeric_field_fails_cleanly();
     test_numeric_field_with_suffix_fails_cleanly();
     test_invalid_side_fails_cleanly();

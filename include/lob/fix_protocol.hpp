@@ -52,6 +52,17 @@ inline int64_t parseFixedPoint(const std::string& s, double scale) {
     return static_cast<int64_t>(value * scale + (value >= 0 ? 0.5 : -0.5));
 }
 
+inline bool parseUnsignedStrict(const std::string& s, uint64_t& out) {
+    if (s.empty()) return false;
+    uint64_t value = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10 + static_cast<uint64_t>(c - '0');
+    }
+    out = value;
+    return true;
+}
+
 // Builds one FIX field "tag=value\x01".
 inline std::string fixField(int tag, const std::string& value) {
     return std::to_string(tag) + "=" + value + kSOH;
@@ -101,6 +112,8 @@ public:
     bool nextMessage(FixTradeFields& out) {
         // Ensure buffer has "8=FIX.4.4<SOH>9=" at minimum.
         if (!fillUntil("9=")) return false;
+        const std::string begin = fixField(8, "FIX.4.4");
+        if (buf_.rfind(begin, 0) != 0) return false;
 
         size_t bodyLenStart = buf_.find("9=", tagSearchStart_);
         size_t bodyLenValStart = bodyLenStart + 2;
@@ -109,13 +122,10 @@ public:
             if (!readMore()) return false;
             sohAfterBodyLen = findSohFrom(bodyLenValStart);
         }
-        int bodyLen = 0;
-        try {
-            bodyLen = std::stoi(buf_.substr(bodyLenValStart, sohAfterBodyLen - bodyLenValStart));
-        } catch (...) {
+        uint64_t bodyLen = 0;
+        if (!parseUnsignedStrict(buf_.substr(bodyLenValStart, sohAfterBodyLen - bodyLenValStart), bodyLen)) {
             return false;
         }
-        if (bodyLen < 0) return false;
 
         // Total message = everything up to end of body (sohAfterBodyLen+1
         // marks start of body) + bodyLen bytes + trailing "10=XXX<SOH>" (7 bytes).
@@ -159,8 +169,10 @@ private:
             // silently trusted just because framing happened to parse.
             size_t checksumFieldStart = msg.rfind("10=");
             if (checksumFieldStart == std::string::npos) return false;
-            unsigned int claimedChecksum =
-                static_cast<unsigned int>(std::stoi(msg.substr(checksumFieldStart + 3, 3)));
+            if (checksumFieldStart + 7 != msg.size()) return false;
+            if (msg[checksumFieldStart + 6] != kSOH) return false;
+            uint64_t claimedChecksum = 0;
+            if (!parseUnsignedStrict(msg.substr(checksumFieldStart + 3, 3), claimedChecksum)) return false;
             unsigned int actualSum = 0;
             for (size_t i = 0; i < checksumFieldStart; ++i) actualSum += static_cast<unsigned char>(msg[i]);
             if (actualSum % 256 != claimedChecksum) return false;
@@ -178,8 +190,15 @@ private:
                 return "";
             };
 
-            out.seq = std::stoull(fieldValue(34));
-            out.transactTimeUs = std::stoull(fieldValue(52));
+            if (fieldValue(8) != "FIX.4.4") return false;
+            if (fieldValue(35) != "X") return false;
+            if (fieldValue(269) != "2") return false;
+            uint64_t seq = 0;
+            uint64_t transactTimeUs = 0;
+            if (!parseUnsignedStrict(fieldValue(34), seq)) return false;
+            if (!parseUnsignedStrict(fieldValue(52), transactTimeUs)) return false;
+            out.seq = seq;
+            out.transactTimeUs = transactTimeUs;
             out.price = parseFixedPoint(fieldValue(270), 100.0);
             int64_t parsedQty = parseFixedPoint(fieldValue(271), 1e8);
             if (out.price <= 0 || parsedQty <= 0) return false;
