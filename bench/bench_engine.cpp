@@ -31,6 +31,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <stdexcept>
 #include <random>
 #include <string>
 #include <thread>
@@ -84,6 +85,36 @@ struct BenchOp {
     Qty qty;
     Timestamp seq;
 };
+
+uint64_t parseUnsignedArg(const char* raw, const char* name) {
+    std::string s(raw);
+    if (s.empty()) throw std::invalid_argument(std::string(name) + " must not be empty");
+    size_t parsedChars = 0;
+    uint64_t value = std::stoull(s, &parsedChars);
+    if (parsedChars != s.size()) {
+        throw std::invalid_argument(std::string(name) + " must be an unsigned integer");
+    }
+    return value;
+}
+
+double parseDoubleArg(const char* raw, const char* name) {
+    std::string s(raw);
+    if (s.empty()) throw std::invalid_argument(std::string(name) + " must not be empty");
+    size_t parsedChars = 0;
+    double value = std::stod(s, &parsedChars);
+    if (parsedChars != s.size()) {
+        throw std::invalid_argument(std::string(name) + " must be numeric");
+    }
+    return value;
+}
+
+double parseCancelRatio(const char* raw) {
+    double value = parseDoubleArg(raw, "cancelRatio");
+    if (value < 0.0 || value > 1.0) {
+        throw std::invalid_argument("cancelRatio must be between 0 and 1");
+    }
+    return value;
+}
 
 // Deterministic synthetic order-flow generator: a random-walking mid price,
 // a mix of marketable (crossing) and resting limit orders, and a cancel
@@ -360,30 +391,42 @@ void runConcurrentBenchmark(size_t numOrders, uint64_t seed, double cancelRatio)
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string mode = (argc > 1) ? argv[1] : "synth";
-
-    if (mode == "synth") {
-        size_t numOrders = (argc > 2) ? std::stoull(argv[2]) : 1'000'000;
-        uint64_t seed = (argc > 3) ? std::stoull(argv[3]) : 42;
-        double cancelRatio = (argc > 4) ? std::stod(argv[4]) : 0.3;
-        runSyntheticBenchmark(numOrders, seed, cancelRatio);
-    } else if (mode == "real") {
-        if (argc < 3) {
-            std::fprintf(stderr, "usage: %s real <csv-path> [limit]\n", argv[0]);
-            return 1;
-        }
-        size_t limit = (argc > 3) ? std::stoull(argv[3]) : 0;
-        runRealDataReplay(argv[2], limit);
-    } else if (mode == "concurrent") {
-        size_t numOrders = (argc > 2) ? std::stoull(argv[2]) : 1'000'000;
-        uint64_t seed = (argc > 3) ? std::stoull(argv[3]) : 42;
-        double cancelRatio = (argc > 4) ? std::stod(argv[4]) : 0.3;
-        runConcurrentBenchmark(numOrders, seed, cancelRatio);
-    } else {
+    auto usage = [&]() {
         std::fprintf(stderr,
                       "usage: %s [synth <N> [seed] [cancelRatio] | real <csv-path> [limit] | "
                       "concurrent <N> [seed] [cancelRatio]]\n",
                       argv[0]);
+    };
+
+    try {
+        std::string mode = (argc > 1) ? argv[1] : "synth";
+
+        if (mode == "synth") {
+            size_t numOrders = (argc > 2) ? static_cast<size_t>(parseUnsignedArg(argv[2], "N")) : 1'000'000;
+            uint64_t seed = (argc > 3) ? parseUnsignedArg(argv[3], "seed") : 42;
+            double cancelRatio = (argc > 4) ? parseCancelRatio(argv[4]) : 0.3;
+            if (numOrders == 0) throw std::invalid_argument("N must be greater than 0");
+            runSyntheticBenchmark(numOrders, seed, cancelRatio);
+        } else if (mode == "real") {
+            if (argc < 3) {
+                std::fprintf(stderr, "usage: %s real <csv-path> [limit]\n", argv[0]);
+                return 1;
+            }
+            size_t limit = (argc > 3) ? static_cast<size_t>(parseUnsignedArg(argv[3], "limit")) : 0;
+            runRealDataReplay(argv[2], limit);
+        } else if (mode == "concurrent") {
+            size_t numOrders = (argc > 2) ? static_cast<size_t>(parseUnsignedArg(argv[2], "N")) : 1'000'000;
+            uint64_t seed = (argc > 3) ? parseUnsignedArg(argv[3], "seed") : 42;
+            double cancelRatio = (argc > 4) ? parseCancelRatio(argv[4]) : 0.3;
+            if (numOrders == 0) throw std::invalid_argument("N must be greater than 0");
+            runConcurrentBenchmark(numOrders, seed, cancelRatio);
+        } else {
+            usage();
+            return 1;
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        usage();
         return 1;
     }
     return 0;
