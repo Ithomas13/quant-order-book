@@ -39,6 +39,7 @@
 #include "csv_replay.hpp"
 #include "lob/allocator.hpp"
 #include "lob/order_book.hpp"
+#include "lob/replay_session.hpp"
 #include "lob/spsc_ring_buffer.hpp"
 
 using namespace lob;
@@ -186,19 +187,6 @@ void runSyntheticBenchmark(size_t numOrders, uint64_t seed, double cancelRatio) 
                  PoolNodeAllocator(numOrders + 1024), ops);
 }
 
-// Seeds a resting book with synthetic two-sided liquidity around `mid`, and
-// (called periodically during replay) replenishes it so 865k+ sequential real
-// trades don't drain a book that starts with only a handful of resting orders.
-template <typename Allocator>
-void seedLiquidity(OrderBook<Allocator>& book, Price mid, OrderId& nextId, Timestamp& seq,
-                    std::mt19937_64& rng, int levelsPerSide, Qty maxQty) {
-    std::uniform_int_distribution<Qty> qtyDist(100, maxQty);
-    for (int i = 1; i <= levelsPerSide; ++i) {
-        book.submitLimit(nextId++, Side::Buy, mid - i, qtyDist(rng), seq++);
-        book.submitLimit(nextId++, Side::Sell, mid + i, qtyDist(rng), seq++);
-    }
-}
-
 void runRealDataReplay(const std::string& csvPath, size_t limit) {
     auto events = bench::loadAggTrades(csvPath, limit);
     if (events.empty()) {
@@ -210,11 +198,11 @@ void runRealDataReplay(const std::string& csvPath, size_t limit) {
     PoolNodeAllocator alloc(20'000);
     OrderBook<PoolNodeAllocator> book(std::move(alloc));
 
-    std::mt19937_64 rng(1234567);
-    OrderId nextId = 1'000'000'000; // separate id space from replayed trade ids, never collides
-    Timestamp seq = 0;
-
-    seedLiquidity(book, events.front().price, nextId, seq, rng, /*levelsPerSide=*/2000, /*maxQty=*/50'000);
+    // Separate id space from replayed trade ids (never collides); shared
+    // seed/replenish logic with the live FIX feed pipeline in feed_client.cpp
+    // -- see lob/replay_session.hpp.
+    ReplaySession session(/*startId=*/1'000'000'000, /*rngSeed=*/1234567);
+    session.seed(book, events.front().price, /*levelsPerSide=*/2000, /*maxQty=*/50'000);
 
     std::vector<uint64_t> latencies;
     latencies.reserve(events.size());
@@ -224,7 +212,7 @@ void runRealDataReplay(const std::string& csvPath, size_t limit) {
     for (size_t i = 0; i < events.size(); ++i) {
         const auto& ev = events[i];
         auto t0 = Clock::now();
-        auto fills = book.submitLimit(nextId++, ev.aggressorSide, ev.price, ev.qty, seq++);
+        auto fills = book.submitLimit(session.nextId++, ev.aggressorSide, ev.price, ev.qty, session.seq++);
         auto t1 = Clock::now();
         latencies.push_back(static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()));
@@ -234,7 +222,7 @@ void runRealDataReplay(const std::string& csvPath, size_t limit) {
         // single day's real trade tape doesn't run the seeded book dry.
         if (i % 2000 == 0 && book.hasBid() && book.hasAsk()) {
             Price replenishMid = (book.bestBid() + book.bestAsk()) / 2;
-            seedLiquidity(book, replenishMid, nextId, seq, rng, /*levelsPerSide=*/50, /*maxQty=*/20'000);
+            session.seed(book, replenishMid, /*levelsPerSide=*/50, /*maxQty=*/20'000);
         }
     }
     auto wallEnd = Clock::now();
