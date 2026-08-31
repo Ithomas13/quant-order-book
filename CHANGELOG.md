@@ -5,6 +5,51 @@ before/after evidence, kept even when a result is a mixed/honest finding rather 
 See `bench/results/summary.md` and the README's Honesty Notes for full methodology on any entry
 below.
 
+## 2026-08-30 — Unified live pipeline: FIX parsing, SPSC ring buffer, and the matching engine as one connected system
+
+Before this pass, three of the project's core subsystems each had their own isolated demo instead
+of running together: `bench_engine concurrent` drove the SPSC ring buffer with synthetic
+data and no FIX/network involved at all; `feed_client.cpp` parsed real FIX over TCP but called
+`submitLimit()` back-to-back on the same thread, so the ring buffer was never in that path either;
+and the Python research layer computed book imbalance through a third, separate in-process replay.
+Real subsystems, but not a real end-to-end simulation.
+
+- **`include/lob/replay_session.hpp`**: extracted the seed/replenish-liquidity bookkeeping that
+  `bench_engine.cpp`'s real-data replay had inline, so it's shared logic instead of duplicated per
+  call site.
+- **`bench/feed_client.cpp` rewritten as the actual unified pipeline**: a network thread connects to
+  `feed_server`, parses the live FIX 4.4 stream, detects sequence gaps and checksum failures, and
+  pushes each parsed trade onto a bounded `SPSCRingBuffer<TimestampedTrade>`
+  (`include/lob/pipeline_types.hpp`). A separate matching thread pops from that buffer and applies
+  every trade to the real `OrderBook<PoolNodeAllocator>`, reporting the same queue-wait vs.
+  engine-latency breakdown `bench_engine`'s synthetic `concurrent` mode reports — now measured on
+  live network+FIX data instead of a synthetic feed — and appending one JSONL record per processed
+  trade (pre-trade top-of-book imbalance, price, side, matched) to an optional output file.
+- **Real full-scale run** against the same 865,233-row BTCUSDT dataset used elsewhere in this repo:
+  848,083 messages received, 17,150 dropped (16,818 gaps, all reconciled exactly via exit code),
+  455,622 matched top-of-book (53.7%), ~487K msgs/sec wall-clock throughput including real network
+  I/O and FIX parsing, ~78 ns mean engine (dequeue-to-processed) latency — directly comparable to
+  the ~42-46 ns synthetic-data number on the same allocator, the difference attributable to real
+  book state depth, not pipeline overhead.
+- **`research/load_pipeline_output.py` + `research/run_from_pipeline.py`**: the Python research
+  layer can now run the identical Newey-West / deflated-Sharpe EMA sweep
+  (`research/engine_backtest.py:backtest_engine_signal`) against the unified pipeline's own JSONL
+  output instead of only a separate in-process replay. Deliberately did not rewire
+  `signal_agent.py`/`ml_predictor.py`/`mcp_server.py` onto this path — they depend on
+  `run_engine_replay`'s fast in-process pybind11 call for per-iteration agent-loop speed, and
+  forcing them onto a separately-built C++ binary's file output would be a regression for that use
+  case, not a unification. Real finding running the sweep against the full 848,083-trade pipeline
+  output: naive p-values all ≈0, but 35-37x Newey-West variance inflation pushes every corrected
+  p-value above the Bonferroni threshold, and the best window's deflated Sharpe is 0.000 — the same
+  conclusion the in-process path reaches, now independently reproduced through the network+FIX+SPSC
+  path.
+- **`research/test_pipeline_output.py`**: unit tests for the JSONL loader (imbalance sign/magnitude,
+  divide-by-zero → NaN not a crash, price-scale conversion, schema validation).
+- CI: 14 stages → 15 (the live-feed smoke step now asserts JSONL output was produced, and a new
+  step runs the pipeline-output loader's tests plus a full guardrail-sweep smoke run against that
+  same CI-generated JSONL). Full 15-stage `scripts/ci.sh` reran green with all optional dependencies
+  installed before this entry was written.
+
 ## 2026-07-16 — Real FIX protocol and an ML predictor, held to the same guardrails
 
 Two more items closed from the ongoing improvement list, plus a real GitHub Actions CI workflow
